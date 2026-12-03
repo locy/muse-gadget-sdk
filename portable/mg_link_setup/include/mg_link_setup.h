@@ -56,7 +56,7 @@ extern "C" {
  * taken (within its window; error_storage also ends the connection 500 ms
  * later, as the reference firmware).
  *
- * Memory: mgls_t (36 B on a 32-bit target: Arm Cortex-M, RV32; 48 B on a 64-bit host) is all the permanent RAM. Everything else, the
+ * Memory: mgls_t (40 B on a 32-bit target: Arm Cortex-M, RV32; 48 B on a 64-bit host) is all the permanent RAM. Everything else, the
  * session keys included, lives in a workspace the firmware lends through
  * borrow() only while the setup service is in use: from the first RX write
  * until the session can't continue (a plaintext-only exchange, a timeout or
@@ -313,6 +313,7 @@ typedef struct mgls {
 	uint8_t refused;    /* mgls_init() refused the config (MGLS_E_CONFIG): every hello gets error_pairing_unavailable */
 	uint16_t conn;      /* the connection followed (mgls_conn_*(); 0 with the plain calls) */
 	uint32_t prompt_at; /* when it was dismissed */
+	uint32_t showing;   /* the prompt's showings, counted (mgls_prompt_seq()); never 0 once one went up */
 } mgls_t;
 
 /* ---- API ---------------------------------------------------------------- */
@@ -378,7 +379,9 @@ bool mgls_idle(const mgls_t *s);
 
 enum mgls_press {
 	MGLS_PRESS_NONE = 0,   /* no pairing waits: the press is the firmware's */
-	MGLS_PRESS_IGNORED,    /* a pairing waits but its prompt isn't up yet: swallow the press */
+	MGLS_PRESS_IGNORED,    /* a pairing waits, but this press can't confirm it (its prompt isn't up yet, a
+				* takeover's hello runs, or its key wasn't seen up while the prompt showed):
+				* swallow the press; the next one confirms */
 	MGLS_PRESS_CONFIRMING, /* the prompt is up: the next mgls_poll() sends pairing_confirmed */
 	MGLS_PRESS_DISMISSED,  /* the talk key on a re-setup prompt: it dismissed the prompt (no talk turn) */
 };
@@ -390,22 +393,77 @@ enum mgls_key {
 };
 
 /*
- * A key was pressed. While the prompt is up (from the first mgls_poll()
+ * The showing a press can confirm now, or 0 while none can (no prompt up, or
+ * a hello that took it over still runs). It changes each time a prompt goes
+ * up, a takeover's included (a new hello's confirm_required on the prompt
+ * that stays on screen); the count skips 0 and comes back to a value only
+ * after 2^32 showings, which no gadget reaches. A press confirms only the
+ * showing its key was last seen up in, so one
+ * that began before the prompt went up confirms nothing, however late it is
+ * reported.
+ *
+ * The board keeps its own copy, `shown`: mgls_prompt_seq(s) while its
+ * prompt is visible (drawn on the panel, the LED cue lit), else 0. It is
+ * set after each mgls_poll() and in the same step as every change of what
+ * the screen shows: 0 before or as a cover (another card, video, the screen
+ * off) shows, and the new value once the prompt's frame has landed (the
+ * flush or refresh-done event, waking the loop for that step); a refresh
+ * that fails or is replaced before it lands keeps 0, and the board draws
+ * the prompt again and takes the value with the next frame that shows it.
+ * While shown is 0 nothing is kept: every key's up_seq and every captured
+ * edge or queued press value goes to 0. Each time shown takes a new nonzero
+ * value it reads every key and the touch screen in that same step (the
+ * baseline): a key gets up_seq = shown only if that read finds it up and,
+ * where the board debounces it, its debounced state is up too (the touch
+ * screen if the read finds no touch), so one press
+ * after the prompt shows confirms, however long before the next sample. A
+ * key read down keeps what it had (0, or an older showing's, which never
+ * matches), debounced yet or not (held through a gap in the scans too), and
+ * needs a release first; a key read up whose debounced state is still down
+ * keeps what it had until its debouncer resolves (sampled at the debounce
+ * cadence meanwhile), and the sample that resolves it up takes shown. A
+ * press is its debounced edge and counts from the last sample that read the
+ * key up: one that began before the baseline counts only if its contact
+ * bounce opened it again at or after the baseline's read (within one
+ * debounce interval plus contact bounce of it). After that, a scanned key
+ * takes up_seq = shown at every sample that reads it up with its debounced
+ * state up, a touch at every read that finds no touch, an
+ * edge-interrupt key at the first down edge of a press (reading the
+ * board's shown, not the core; the edges of its bounce keep that value
+ * until a debounced release), a latched
+ * edge or a FIFO from the read before the one that found the press (the
+ * baseline read consumes what was pending then). A click reported only on
+ * its release can't show when the press began: read the key's level if the
+ * hardware has one; otherwise each click passes the value kept, and every
+ * read that finds an event of the key keeps shown as it was at the read
+ * before that one (the event latched after that read, and the next press
+ * began after the event ended; a press may already be under way at the read
+ * that finds it), so the first click after a showing confirms nothing and
+ * the next one does.
+ * Never take the value when the press is reported. INTEGRATION.md section 5.
+ */
+uint32_t mgls_prompt_seq(const mgls_t *s);
+
+/*
+ * A key was pressed; up_seq is the board's shown at the key's last up
+ * evidence before it (mgls_prompt_seq()). While the prompt is up (from the first mgls_poll()
  * after confirm_required went out) one press confirms a first setup, any
  * key; a re-setup only from a key that isn't the talk key (MGLS_KEY_OTHER):
  * the talk key dismisses a re-setup prompt instead (MGLS_PRESS_DISMISSED).
- * No hold, no press time and no edge check, whenever the press began.
- * Before the prompt is up it's swallowed, not remembered. While the result
- * is not MGLS_PRESS_NONE the press must not do anything else (push-to-talk,
- * menus). A board whose only key is the talk key re-sets up only in setup
- * mode: it sets config setup_mode(), and in setup mode reports that key as
- * MGLS_KEY_OTHER.
+ * No hold and no press time: the press confirms if its key was seen up
+ * while this showing was visible (up_seq is the current mgls_prompt_seq()).
+ * Before the prompt is up, while a hello that took it over runs, or with a
+ * key not seen up since it went up, it's swallowed, not remembered: the next
+ * press confirms. While the result is not MGLS_PRESS_NONE the press must not
+ * do anything else (push-to-talk, menus). A board whose only key is the
+ * talk key re-sets up only in setup mode: it sets config setup_mode(), and
+ * in setup mode reports that key as MGLS_KEY_OTHER.
  */
-enum mgls_press mgls_press_key(mgls_t *s, enum mgls_key key);
+enum mgls_press mgls_press_key(mgls_t *s, enum mgls_key key, uint32_t up_seq);
 
-/* mgls_press_key(s, MGLS_KEY_TALK): a press of the talk key. A board with a dedicated confirm key reports it with
- * mgls_press_key(s, MGLS_KEY_OTHER). */
-enum mgls_press mgls_press(mgls_t *s);
+/* mgls_press_key(s, MGLS_KEY_TALK, up_seq): a press of the talk key. A board with a dedicated confirm key reports it
+ * with mgls_press_key(s, MGLS_KEY_OTHER, up_seq). */
+enum mgls_press mgls_press(mgls_t *s, uint32_t up_seq);
 
 /* The prompt dismissed, a first setup's or a re-setup's: pairing_confirm_timeout from the next mgls_poll(), a drop,
  * MGLS_EV_CONFIRM_TIMEOUT; the stored set stays (the phone can start again). Only the back gesture (a swipe, or a
@@ -415,12 +473,14 @@ enum mgls_press mgls_press(mgls_t *s);
  * dismissed one; false with no prompt up or once it confirmed. */
 bool mgls_dismiss(mgls_t *s);
 
-/* A tap on the on-screen Confirm disc while mgls_confirm_armed(): confirms a first setup or a re-setup from the
- * next mgls_poll(). False: nothing armed. */
-bool mgls_confirm_gesture(mgls_t *s);
+/* A tap on the on-screen Confirm disc while mgls_confirm_armed(); up_seq is the board's shown at the last touch
+ * sample with no touch before its touch-down (mgls_prompt_seq()). Confirms a first setup or a re-setup from the next
+ * mgls_poll(). False: nothing to confirm (no prompt up, a hello that took it over still runs, or a touch that began
+ * before this showing went up): the next tap confirms. */
+bool mgls_confirm_gesture(mgls_t *s, uint32_t up_seq);
 
-/* The prompt is up: confirm_required went out, and a press confirms (now, or once a hello that took the prompt over
- * reaches its own confirm_required, without the prompt leaving the screen). The UI shows the pairing prompt while
+/* The prompt is up: confirm_required went out, and a press confirms (now, or, after a hello took the prompt over
+ * without it leaving the screen, a press begun after that hello's own confirm_required went out). The UI shows the pairing prompt while
  * this is true: from MGLS_EV_CONFIRM_ARMED until MGLS_EV_CONFIRMED, MGLS_EV_CONFIRM_TIMEOUT or
  * MGLS_EV_SESSION_ENDED (a takeover sends none of these). */
 bool mgls_confirm_armed(const mgls_t *s);
@@ -454,7 +514,8 @@ size_t mgls_adv_build(uint8_t *out, size_t cap, bool set_up);
 size_t mgls_format_name(char *out, size_t cap, const char *model, const uint8_t bd_addr[6]);
 
 #if defined(MGLS_ENABLE_SIMULATED_PRESS)
-/* Bench builds only (a console ">pair.confirm"): as mgls_press_key(s, MGLS_KEY_OTHER). */
+/* Bench builds only (a console ">pair.confirm", sent once "@pair.pending" shows the prompt is up): as
+ * mgls_press_key(s, MGLS_KEY_OTHER, mgls_prompt_seq(s)). */
 enum mgls_press mgls_simulated_press(mgls_t *s);
 #endif
 

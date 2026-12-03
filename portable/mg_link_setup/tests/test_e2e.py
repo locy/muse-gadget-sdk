@@ -230,6 +230,115 @@ class Press(Base):
         p.poll(0)
         self.assertEqual(p.status()["status"], "pairing_confirmed")
 
+    def test_a_press_that_began_before_the_prompt_confirms_nothing(self):
+        # The key (or a touch) goes down before the prompt is up and its press is reported only after the prompt went
+        # up (a debounce, a stalled input task): it was never seen up during this showing, so it confirms nothing,
+        # however late it comes. It is still the prompt's (no talk turn), and the next press confirms.
+        p = self.phone()
+        p.write(p.hello())
+        p.accept_ready(p.recv())
+        self.sim.cmd("keydown")
+        p.write(p.seal({"action": "pairing_client_finished"}))
+        self.assertEqual(p.status()["status"], "confirm_required")
+        p.poll()
+        p.poll()
+        self.assertTrue(self.sim.state()["armed"])
+        self.assertIn("R gesture 0", self.sim.cmd("gesture"), "a touch that began before the prompt")
+        self.sim.cmd("keydown")
+        self.assertIn("R press 1", self.sim.cmd("press"), "swallowed: no talk turn, not remembered")
+        p.poll()
+        self.assertIsNone(p.recv(), "a press that began before the prompt confirmed it")
+        self.assertTrue(self.sim.state()["armed"])
+        self.assertIn("R press 2", self.sim.cmd("press"))       # seen up at the poll since: it confirms
+        p.poll()
+        self.assertEqual(p.status()["status"], "pairing_confirmed")
+
+    def test_a_key_up_as_the_prompt_shows_confirms_with_its_first_press(self):
+        # The board reads its key when the prompt shows (the baseline) and not again before the press: a slow or
+        # event-driven loop whose last scan came before the prompt. One press confirms, a key or a tap.
+        for cmd, ok in (("press", "R press 2"), ("gesture", "R gesture 1")):
+            with self.subTest(cmd):
+                self.restart_sim(*self.sim_args)
+                self.sim.cmd("scan baseline")
+                p = self.phone()
+                p.write(p.hello())
+                p.accept_ready(p.recv())
+                self.sim.cmd("sample")                                # the last scan, before the prompt
+                p.write(p.seal({"action": "pairing_client_finished"}))
+                self.assertEqual(p.status()["status"], "confirm_required")
+                p.poll()                                              # the prompt shows: the baseline reads it up
+                p.poll(5000)
+                self.assertIn(ok, self.sim.cmd(cmd))
+                p.poll()
+                self.assertEqual(p.status()["status"], "pairing_confirmed")
+
+    def test_an_edge_interrupt_key_confirms_with_its_first_press_after_the_prompt(self):
+        # An edge-interrupt key passes the board's shown at its down edge: one that went down before the prompt
+        # confirms nothing, the first one after it does; no scan at all.
+        self.sim.cmd("scan edge")
+        p = self.phone()
+        p.write(p.hello())
+        p.accept_ready(p.recv())
+        self.sim.cmd("keydown")
+        p.write(p.seal({"action": "pairing_client_finished"}))
+        self.assertEqual(p.status()["status"], "confirm_required")
+        p.poll()
+        self.assertIn("R press 1", self.sim.cmd("press"))
+        p.poll(3000)
+        self.assertIn("R press 2", self.sim.cmd("press"))
+        p.poll()
+        self.assertEqual(p.status()["status"], "pairing_confirmed")
+
+    def test_an_edge_taken_before_a_cover_confirms_nothing(self):
+        # An edge-interrupt key's down edge taken while the prompt showed and reported once another card covers it
+        # confirms nothing, nor once the prompt is visible again: a cover drops what the board kept. The next press
+        # confirms.
+        self.sim.cmd("scan edge")
+        p = self.phone()
+        p.write(p.hello())
+        p.accept_ready(p.recv())
+        p.write(p.seal({"action": "pairing_client_finished"}))
+        self.assertEqual(p.status()["status"], "confirm_required")
+        p.poll()
+        self.sim.cmd("keydown")
+        self.sim.cmd("hide")
+        self.assertIn("R press 1", self.sim.cmd("press"), "an edge from before the cover, reported under it")
+        self.sim.cmd("show")
+        self.sim.cmd("keydown")
+        self.sim.cmd("hide")
+        self.sim.cmd("show")
+        self.assertIn("R press 1", self.sim.cmd("press"), "an edge from before the cover, reported after it")
+        p.poll()
+        self.assertIsNone(p.recv(), "an edge from before a cover confirmed the prompt")
+        self.assertIn("R press 2", self.sim.cmd("press"))
+        p.poll()
+        self.assertEqual(p.status()["status"], "pairing_confirmed")
+
+    def test_a_press_while_the_prompt_is_drawing_or_covered_confirms_nothing(self):
+        # The board's shown is 0 until the prompt's frame is on the panel and while another card covers it: a press
+        # or tap then confirms nothing; once it is visible again, its baseline lets one press confirm.
+        p = self.phone()
+        p.write(p.hello())
+        p.accept_ready(p.recv())
+        self.sim.cmd("hide")                                      # a slow refresh: the frame isn't on the panel yet
+        p.write(p.seal({"action": "pairing_client_finished"}))
+        self.assertEqual(p.status()["status"], "confirm_required")
+        p.poll()
+        p.poll()
+        self.assertTrue(self.sim.state()["armed"])
+        self.assertIn("R press 1", self.sim.cmd("press"), "a press while the prompt was drawing")
+        self.assertIn("R gesture 0", self.sim.cmd("gesture"))
+        self.sim.cmd("show")
+        self.sim.cmd("hide")                                      # another card covers it
+        p.poll()
+        self.assertIn("R press 1", self.sim.cmd("press"), "a press while the prompt was covered")
+        p.poll()
+        self.assertIsNone(p.recv(), "a press while the prompt wasn't visible confirmed it")
+        self.sim.cmd("show")
+        self.assertIn("R press 2", self.sim.cmd("press"))
+        p.poll()
+        self.assertEqual(p.status()["status"], "pairing_confirmed")
+
     def test_an_answer_before_the_arm_keeps_it(self):
         # The prompt finds no buffer and goes out at the start of the next poll, which has a message from the phone
         # to answer: the answer waits for the poll that arms the press, so the arm isn't lost.
@@ -438,9 +547,10 @@ class ReSetupPromptRate(Base):
         b.poll()
         self.assertEqual(b.status()["status"], "pairing_confirmed", "under B's keys")
 
-    def test_a_press_while_a_takeover_runs_confirms_it(self):
-        # The prompt is still up while B's handshake runs: a press then is the prompt's, and confirms B once B's
-        # confirm_required has gone out.
+    def test_a_press_while_a_takeover_runs_confirms_nothing(self):
+        # The prompt stays up while B's handshake runs: a press then is the prompt's (no talk turn) but confirms
+        # nothing, not B once B's confirm_required has gone out, nor C's after another takeover; a press after the
+        # newest prompt went out does.
         self.setup_device()
         self.sim.cmd("disconnect")
         a = self.phone()
@@ -448,11 +558,63 @@ class ReSetupPromptRate(Base):
         b = Phone(self.sim, 247, t0=a.t)
         b.write(b.hello())
         b.accept_ready(b.recv())
-        self.assertIn("R press 2", self.sim.cmd("presskey other"), "the prompt's key: no talk turn")
+        self.assertIn("R press 1", self.sim.cmd("presskey other"), "the prompt's key: no talk turn, not remembered")
+        self.assertIn("R gesture 0", self.sim.cmd("gesture"))
         b.write(b.seal({"action": "pairing_client_finished"}))
         self.assertEqual(b.status()["status"], "confirm_required")
         b.poll()
-        self.assertEqual(b.status()["status"], "pairing_confirmed")
+        b.poll()
+        self.assertIsNone(b.recv(), "a press made before B's prompt confirmed B")
+        c = Phone(self.sim, 247, t0=b.t)
+        c.write(c.hello())
+        c.accept_ready(c.recv())
+        self.assertIn("R press 1", self.sim.cmd("presskey other"))
+        c.write(c.seal({"action": "pairing_client_finished"}))
+        self.assertEqual(c.status()["status"], "confirm_required")
+        c.poll()
+        c.poll()
+        self.assertIsNone(c.recv(), "a press made before C's prompt confirmed C")
+        self.assertIn("R press 2", self.sim.cmd("presskey other"))
+        c.poll()
+        self.assertEqual(c.status()["status"], "pairing_confirmed", "under C's keys")
+
+    def test_a_key_down_since_the_prompt_before_a_takeover_confirms_nothing(self):
+        # The key goes down while A's prompt is up and its press is reported only after B took the prompt over:
+        # seen up during A's showing, not B's, so it confirms neither; the next press confirms B.
+        self.setup_device()
+        self.sim.cmd("disconnect")
+        a = self.phone()
+        a.pair(press=False)
+        self.sim.cmd("keydown")
+        b = Phone(self.sim, 247, t0=a.t)
+        b.pair(press=False)
+        self.assertTrue(self.sim.state()["armed"])
+        self.assertIn("R press 1", self.sim.cmd("presskey other"))
+        b.poll()
+        self.assertIsNone(b.recv(), "a press that began during A's prompt confirmed B")
+        self.assertIsNone(a.recv())
+        self.assertIn("R press 2", self.sim.cmd("presskey other"))
+        b.poll()
+        self.assertEqual(b.status()["status"], "pairing_confirmed", "under B's keys")
+
+    def test_a_key_held_across_256_takeovers_confirms_nothing(self):
+        # The count is 32 bits: a key down since A's prompt stays from A's showing however many takeovers follow
+        # (an 8-bit count would come back onto it after 256), and its press confirms nothing; the next one does.
+        self.setup_device()
+        self.sim.cmd("disconnect")
+        a = self.phone()
+        a.pair(press=False)
+        self.sim.cmd("keydown")
+        last = a
+        for _ in range(256):
+            last = Phone(self.sim, 247, t0=last.t)
+            last.pair(press=False)
+        self.assertIn("R press 1", self.sim.cmd("presskey other"))
+        last.poll()
+        self.assertIsNone(last.recv(), "a press from 256 showings ago confirmed the prompt")
+        self.assertIn("R press 2", self.sim.cmd("presskey other"))
+        last.poll()
+        self.assertEqual(last.status()["status"], "pairing_confirmed", "under the last hello's keys")
 
     def test_a_new_prompt_within_10_s_of_a_dismiss_is_refused(self):
         # With no prompt up, a hello on the same connection within 10 s of a dismiss (here in the very poll that ends
@@ -854,7 +1016,7 @@ class TakeoverRefused(Base):
         return p
 
     def ghost_sequence(self, field, value, resetup=True):
-        # The review's sequence: a refused takeover hello, a talk press, back, a valid hello on the same connection.
+        # A refused takeover hello, a talk press, back, then a valid hello on the same connection.
         p = self.refused_takeover(self.prompt(resetup), field, value)
         self.assertIn("R press 0", self.sim.cmd("press"), "no prompt up: the talk key is the firmware's")
         self.assertIn("R dismiss 0", self.sim.cmd("dismiss"), "nothing to dismiss")
@@ -904,13 +1066,13 @@ class TakeoverRefused(Base):
         self.assertEqual(self.sim.state()["active"], 0)
 
     def test_back_ends_a_prompt_while_a_takeover_runs(self):
-        # A first setup's prompt; hello B takes it over; a talk press is kept for B (one press confirms a first
-        # setup); back while B's handshake runs ends the prompt and the press with it: B is never confirmed.
+        # A first setup's prompt; hello B takes it over; a talk press while B's handshake runs is swallowed, not
+        # kept for B; back then ends the prompt: B is never confirmed.
         p = self.prompt(resetup=False)
         b = Phone(self.sim, 247, t0=p.t)
         b.write(b.hello())
         b.accept_ready(b.recv())
-        self.assertIn("R press 2", self.sim.cmd("press"), "kept for B")
+        self.assertIn("R press 1", self.sim.cmd("press"), "the prompt's, not kept for B")
         self.assertIn("R dismiss 1", self.sim.cmd("dismiss"), "back ends it, in any phase")
         b.poll()
         self.assertEqual(b.status()["status"], "pairing_confirm_timeout")

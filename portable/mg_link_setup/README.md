@@ -40,7 +40,7 @@ guide.
 ## API in one screen
 
 ```c
-static mgls_t setup;                 /* 36 B on 32-bit: all the permanent state */
+static mgls_t setup;                 /* 40 B on 32-bit: all the permanent state */
 static const mgls_config_t cfg = {   /* in flash: identity + callbacks */
 	.bd_addr = addr, .firmware_version = "1.2.3", .mgcommands = 1,
 	.borrow = lend_ws, .release = return_ws,          /* the workspace */
@@ -59,9 +59,13 @@ mgls_connected(&setup, now_ms);                /* any connection */
 mgls_mtu_changed(&setup, mtu);
 mgls_rx(&setup, data, len);                    /* RX characteristic write */
 mgls_poll(&setup, now_ms);                     /* main loop, <= 50 ms apart while !mgls_idle() */
-if (mgls_press_key(&setup, MGLS_KEY_TALK) != MGLS_PRESS_NONE) {} /* a key: not push-to-talk then */
-mgls_press_key(&setup, MGLS_KEY_OTHER);        /* a key that isn't the talk key (a re-setup's confirm) */
-mgls_confirm_gesture(&setup);                  /* a tap on the Confirm disc */
+shown = visible ? mgls_prompt_seq(&setup) : 0; /* after each poll, and as the prompt is covered or revealed */
+if (shown == 0) up = 0;                        /* nothing kept while it isn't visible */
+else if (reads_up && debounced_up) up = shown; /* read when shown changes (the baseline) and at every scan */
+/* a press passes the up kept from before it, never shown as it is when the press is reported */
+if (mgls_press_key(&setup, MGLS_KEY_TALK, up) != MGLS_PRESS_NONE) {} /* a key: not push-to-talk then */
+mgls_press_key(&setup, MGLS_KEY_OTHER, up);    /* a key that isn't the talk key (a re-setup's confirm) */
+mgls_confirm_gesture(&setup, up);              /* a tap on the Confirm disc (up: its last untouched sample) */
 mgls_dismiss(&setup);                          /* "Not now": the back gesture */
 mgls_confirm_armed(&setup);                    /* the UI shows "Tap to pair" / "Press <key> to pair" */
 mgls_disconnected(&setup);
@@ -83,7 +87,7 @@ measured 403 B and 1,396 B).
 
 | | Bytes |
 |---|---|
-| `mgls_t` (permanent) | 36 on rv32 / Cortex-M |
+| `mgls_t` (permanent) | 40 on rv32 / Cortex-M |
 | `mgtp_t` (permanent, or per connection) | 40 |
 | `mglss_t` (optional store) | 16 |
 | static data (the RNG hook) | 12 |
@@ -137,10 +141,18 @@ tests/run.sh          # strict -Werror build, unit tests in four builds,
   a RAM flash): the vector session byte for byte; whole setups at MTU 23,
   185, 247 and 498; a prompt with no timer and the confirmed-idle timeout;
   presses before the prompt is up (the poll after it went out) swallowed,
-  one press in its very millisecond confirming, an answer sent before that
+  one press in its very millisecond confirming, a press or tap whose key
+  went down before the prompt went up confirming nothing however late it is
+  reported (the next press confirms), one press confirming when the key
+  was up as the prompt showed with no scan since (an interrupt-driven key or
+  a slow loop), none while the prompt is drawing or covered nor from an
+  edge taken before a cover, a key held across 256 takeovers confirming
+  nothing, an answer
+  sent before that
   poll keeping the prompt; the back gesture dismissing it; the talk key
   dismissing a re-setup prompt and a one-key board refusing a re-setup
-  outside setup mode; a hello taking its own connection's prompt over and
+  outside setup mode; a hello taking its own connection's prompt over (a
+  press begun before the new hello's prompt went out confirming nothing) and
   another connection's getting busy; re-provisioning a
   set-up gadget (old K refused, new K matches, the old token gone, never two
   sets), confirmed by another key or the Confirm disc (a re-setup's
