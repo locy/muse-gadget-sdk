@@ -25,6 +25,7 @@
 #include <string.h>
 
 #include "button.h"
+#include "link_pairing.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -43,8 +44,9 @@ static const char *TAG = "link.matrix";
 typedef uint8_t frame_t[SIZE][SIZE / 8];
 
 static esp_lcd_panel_handle_t s_panel;
-static SemaphoreHandle_t s_lock;    // s_frame and s_image
+static SemaphoreHandle_t s_lock;    // s_frame, s_image and s_picture
 static frame_t s_frame;
+static frame_t s_picture;           // the image, kept while the setup prompt has the matrix
 static bool s_image;                // showing an image, not the status
 static atomic_int s_state = LED_STATE_BOOT;
 static unsigned s_draw_failures;
@@ -142,24 +144,40 @@ static void draw_status(frame_t f, led_state_t state, unsigned phase) {
     }
 }
 
-static void show(void) {
+// True if the frame went to the matrix.
+static bool show(void) {
     esp_err_t err = esp_lcd_panel_draw_bitmap(s_panel, 0, 0, SIZE, SIZE, s_frame);
     if (err == ESP_OK) {
         s_draw_failures = 0;
     } else if (s_draw_failures++ % 50 == 0) {
         ESP_LOGW(TAG, "matrix draw failed: %s", esp_err_to_name(err));
     }
+    return err == ESP_OK;
 }
 
 static void matrix_task(void *arg) {
     (void)arg;
+    bool prompt_was = false;
     for (unsigned phase = 0;; phase++) {
+        // Link's setup prompt has the matrix while it waits for its press, over an image or a status that came in
+        // meanwhile, and takes the press once a frame with its "!" lit is on the matrix.
+        led_state_t state = (led_state_t)atomic_load(&s_state);
+        bool prompt = state == LED_STATE_PAIRING_CONFIRM_REQUIRED || link_pairing_confirmation_armed();
+        bool lit = false;
         xSemaphoreTake(s_lock, portMAX_DELAY);
-        if (!s_image) {
-            draw_status(s_frame, (led_state_t)atomic_load(&s_state), phase);
+        if (prompt) {
+            draw_status(s_frame, LED_STATE_PAIRING_CONFIRM_REQUIRED, phase);
+            lit = show() && (phase & 1);
+        } else if (!s_image) {
+            draw_status(s_frame, state, phase);
+            show();
+        } else if (prompt_was) {
+            memcpy(s_frame, s_picture, sizeof(s_frame));   // the prompt is over: the image again
             show();
         }
+        prompt_was = prompt;
         xSemaphoreGive(s_lock);
+        if (lit) link_pairing_prompt_presented();
         vTaskDelay(pdMS_TO_TICKS(FRAME_MS));
     }
 }
@@ -167,6 +185,9 @@ static void matrix_task(void *arg) {
 // ---- led_status.h --------------------------------------------------------------
 
 bool led_status_init(void) {
+    // A setup press counts once the "!" is lit (matrix_task). Set first: a matrix that fails to start never lights
+    // it, so no press confirms.
+    link_pairing_set_late_prompt();
     s_lock = xSemaphoreCreateMutex();
     if (!s_lock) return false;
     esp_err_t err = matrix_start(&s_panel);
@@ -217,14 +238,14 @@ bool led_status_draw_rect(int x, int y, int w, int h, const uint16_t *pixels) {
     xSemaphoreTake(s_lock, portMAX_DELAY);
     if (!s_image) {
         s_image = true;
-        memset(s_frame, 0, sizeof(s_frame));
+        memset(s_picture, 0, sizeof(s_picture));
     }
     for (int r = 0; r < h; r++) {
         for (int i = 0; i < w; i++, src += 2) {
             unsigned px = (unsigned)src[0] << 8 | src[1];
             unsigned red = (px >> 11) * 255 / 31, green = (px >> 5 & 63) * 255 / 63,
                      blue = (px & 31) * 255 / 31;
-            uint8_t *byte = &s_frame[y + r][(x + i) / 8], bit = (uint8_t)(0x80 >> ((x + i) % 8));
+            uint8_t *byte = &s_picture[y + r][(x + i) / 8], bit = (uint8_t)(0x80 >> ((x + i) % 8));
             if ((77 * red + 150 * green + 29 * blue) >> 8 >= 128) {
                 *byte |= bit;
             } else {
@@ -232,7 +253,11 @@ bool led_status_draw_rect(int x, int y, int w, int h, const uint16_t *pixels) {
             }
         }
     }
-    show();
+    // Shown at once, unless the setup prompt has the matrix: then once it's over (matrix_task).
+    if (atomic_load(&s_state) != LED_STATE_PAIRING_CONFIRM_REQUIRED && !link_pairing_confirmation_armed()) {
+        memcpy(s_frame, s_picture, sizeof(s_frame));
+        show();
+    }
     xSemaphoreGive(s_lock);
     return true;
 }

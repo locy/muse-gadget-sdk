@@ -266,12 +266,129 @@ int main(void) {
         for (int x = 0; x < OLED_WIDTH; x++) assert(!lit(s_oled_fb, x, y));
     }
 
-    /* A first setup's confirmation and a re-setup's alike: one press. */
-    oled_show_state(LED_STATE_PAIRING_CONFIRM_REQUIRED);
+    /* A first setup's confirmation and a re-setup's alike: one press, once its words are on the panel (the prompt
+     * takes its press only then): not while the writes fail, at once when they go through. */
+    reset_tx();
+    assert(oled_show_state(LED_STATE_BOOT));
+    g_fail_from = 0;
+    assert(!oled_show_state(LED_STATE_PAIRING_CONFIRM_REQUIRED));
     assert(strcmp(s_oled_status, "Press BOOT to confirm") == 0);
+    reset_tx();
+    assert(oled_show_state(LED_STATE_PAIRING_CONFIRM_REQUIRED));
     puts("ok");
     return 0;
 }
+"""
+
+
+# The confirm cue on a light (led_status.c's breathe_cue, cue_lit, cue_covered) with the light and Link faked: each
+# prompt takes its press from the cue's first visible output (the first step that isn't dark, written, in either half
+# of a breath), never on a failed write; a voice or volume frame over it hides it, and the cue's next output shows it
+# as a new showing.
+CUE_HARNESS = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+typedef struct { uint8_t r, g, b; } rgb_t;
+static const rgb_t COLOR_OFF = {0, 0, 0};
+typedef unsigned TickType_t;
+#define pdMS_TO_TICKS(ms) ((TickType_t)(ms))
+/* The light: each write, and whether writes fail. */
+static bool fail;
+static int lit_writes;
+#ifndef XVF3800_RING
+static bool led_hw_set_color(rgb_t c) {
+    if (fail) return false;
+    lit_writes += c.r || c.g || c.b;
+    return true;
+}
+#endif
+/* Link and the update's prompt (link_pairing.c, muse_local_press.c), modelled: an arming per presentation, a hiding
+ * undoes it; the update's showings. */
+static bool presented;
+static int armings, update_showings;
+static void link_pairing_prompt_presented(void) { armings += !presented; presented = true; }
+static void link_pairing_prompt_hidden(void) { presented = false; }
+static uint32_t muse_local_press_prompt_gen(void) { return 1; }
+static void muse_local_press_light_shown(uint32_t gen) { (void)gen; update_showings++; }
+/* The steps' waits: what was shown before each, and the wait after which the writes go through again. */
+static int delays, armed_at = -1, armings_before, recover_at = -1;
+static void vTaskDelay(TickType_t t) {
+    (void)t;
+    if (armings > armings_before && armed_at < 0) armed_at = delays;
+    if (++delays == recover_at) fail = false;
+}
+@LCD@
+@CUE@
+@DIM@
+static const rgb_t BLUE = {0, 0, 80};
+/* The breath's first step that isn't dark: on a status screen, the first whose bar colour isn't black once encoded. */
+#ifndef FIRST_LIT
+#define FIRST_LIT 1
+#endif
+static void reset(void) { delays = lit_writes = 0; armed_at = recover_at = -1; armings_before = armings; fail = false; }
+int main(void) {
+    s_cue_setup = s_cue_update = true;
+    reset();
+    breathe_cue(BLUE, 2000, cue_lit);
+    assert(armings == 1 && update_showings == 1 && armed_at == FIRST_LIT);   /* at the first step that isn't dark */
+    breathe_cue(BLUE, 2000, cue_lit);
+    assert(armings == 1 && update_showings == 1);                    /* the same showing, breathing on */
+    cue_covered();                                                    /* the volume takes the light */
+    assert(!presented && !s_prompt_shown);
+    reset();
+    fail = true;                                                      /* the light's writes fail: nothing shows */
+    breathe_cue(BLUE, 2000, cue_lit);
+    assert(armings == 1 && update_showings == 1 && !lit_writes);
+    reset();
+    breathe_cue(BLUE, 2000, cue_lit);                                 /* back: a new showing at its first output */
+    assert(armings == 2 && update_showings == 2 && armed_at == FIRST_LIT);
+    cue_covered();
+    reset();
+    fail = true; recover_at = 30;                                     /* the rising half's writes fail, then work */
+    breathe_cue(BLUE, 2000, cue_lit);
+    assert(armings == 3 && update_showings == 3 && armed_at == 30);   /* at the falling half's first output */
+#ifdef XVF3800_RING
+    cue_covered();
+    reset();
+    s_ring_powered = false; power_from = 5;                           /* the XMOS booting: no ring power until then */
+    breathe_cue(BLUE, 2000, cue_lit);
+    assert(armings == 4 && armed_at == 5 && lit_writes > 5);          /* colours taken before it showed nothing */
+    cue_covered();
+    rgb_t voice[RING_LEDS] = {{0, 80, 0}};
+    assert(ring_show(voice) && effect == XVF3800_LED_RING);          /* a voice frame's ring takes the light */
+    reset();
+    effect_from = 12;                                                 /* the switch back to one colour fails till then */
+    breathe_cue(BLUE, 2000, cue_lit);
+    assert(armings == 5 && armed_at == 12);
+#endif
+    return 0;
+}
+"""
+
+
+XVF3800_FAKES = r"""
+typedef int esp_err_t;
+#define ESP_OK 0
+#define RING_LEDS 12
+#define XVF3800_LED_SOLID 3
+#define XVF3800_LED_RING 5
+/* The XMOS: the colour and ring writes fail with the light's; the ring's power, and the effect switch, fail before
+ * the steps power_from and effect_from. */
+static int power_from, effect_from, effect = -1;
+static esp_err_t xvf3800_ring_power(bool on) { (void)on; return delays < power_from ? -1 : ESP_OK; }
+static esp_err_t xvf3800_led_effect(uint8_t e) {
+    if (delays < effect_from) return -1;
+    effect = e;
+    return ESP_OK;
+}
+static esp_err_t xvf3800_led_colour(uint8_t r, uint8_t g, uint8_t b) {
+    if (fail) return -1;
+    lit_writes += r || g || b;
+    return ESP_OK;
+}
+static esp_err_t xvf3800_led_ring(const uint8_t *rgb, size_t leds) { (void)rgb; (void)leds; return fail ? -1 : ESP_OK; }
 """
 
 
@@ -302,6 +419,32 @@ class LinkOledStatusTest(unittest.TestCase):
             self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
             result = subprocess.run([str(exe)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_confirm_cue_takes_its_press_from_its_first_visible_output(self) -> None:
+        source = LED_C.read_text()
+        cue = _between(source, "static volatile bool s_prompt_shown;", "#if CONFIG_HOMEHUB_LED_BACKEND_PWM_RGB")
+        dim = _between(source, "// True if a colour that isn't dark went out.", "static void breathe(rgb_t c,")
+        # A status screen's bars (the ideaspark: RGB565 high byte first): a dim step that encodes to black isn't lit.
+        level = next(line for line in source.splitlines() if line.startswith("#define LCD_FULL_LEVEL"))
+        lcd = ("#define CONFIG_HOMEHUB_DISPLAY 1\n" + level + "\n"
+               "static uint16_t lcd_from_be(uint16_t px) { return px; }\n"
+               + _between(source, "// A colour in the panel's pixel format.", "static bool dot_cell_set("))
+        # The reSpeaker XVF3800's ring (its XMOS drives the LEDs): a colour shows only once the ring is powered and
+        # set to show it; a write the XMOS refuses, or the effect switch failing, shows nothing.
+        xvf = (XVF3800_FAKES + _between(source, "// The XVF3800 drives the 12 WS2812 LEDs itself",
+                                        "// Connected: green for a moment"))
+        for name, prefix, flags in (("light", "", []), ("bars", lcd, ["-DFIRST_LIT=2"]),
+                                    ("xvf3800", xvf, ["-DXVF3800_RING"])):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                harness = Path(tmp) / "cue.c"
+                harness.write_text(CUE_HARNESS.replace("@LCD@", prefix).replace("@CUE@", cue).replace("@DIM@", dim))
+                exe = Path(tmp) / "cue"
+                compiled = subprocess.run([*CC, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                                           "-Wno-unused-variable", *flags, str(harness), "-o", str(exe)],
+                                          capture_output=True, text=True)
+                self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+                result = subprocess.run([str(exe)], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_helper_parses(self) -> None:
         helper = ROOT / "tools" / "board.sh"

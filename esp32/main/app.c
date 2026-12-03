@@ -4392,7 +4392,7 @@ static void on_button_short_press(void) {
             return;
         }
         uint32_t session_generation =
-            link_pairing_confirm_active_session(button_pressed_after_us());
+            link_pairing_confirm_active_session(button_press_up_seq());
         if (session_generation) {
             notify_pairing_confirmed(session_generation);
             ESP_LOGI(TAG, "button short-press confirmed active pairing session");
@@ -4414,7 +4414,7 @@ static void on_button_short_press(void) {
 // A Muse Gadget's setup prompt takes the button's press at its down edge
 // (button_set_confirm): one press confirms a first setup or a re-setup,
 // however long it's held; it's then no tap, double tap or setup reset.
-static bool on_button_confirm(void) {
+static bool on_button_confirm(uint32_t up_seq) {
     bool shown = prompt_shown();
     bool waiting = link_pairing_confirmation_required();
     if ((!shown && !waiting) || !ble_server_has_connection()) return false;
@@ -4425,10 +4425,12 @@ static bool on_button_confirm(void) {
         return true;
     }
     if (!shown || !waiting) return true;   // not on show yet, or its new hello is being answered: nothing confirmed
-    uint32_t session_generation = link_pairing_confirm_active_session(0);
+    uint32_t session_generation = link_pairing_confirm_active_session(up_seq);
     if (session_generation) {
         notify_pairing_confirmed(session_generation);
         ESP_LOGI(TAG, "button press confirmed the pairing");
+    } else {
+        ESP_LOGI(TAG, "button press didn't confirm (it began before the prompt): press again");
     }
     return true;
 }
@@ -4771,7 +4773,7 @@ void app_ble_companion_set(bool advertise) {
     if (config_setup_complete()) ui_set_ble(advertise ? "companion" : "off");
 }
 
-bool app_confirm_pairing_press(int64_t pressed_after_us, bool talk_key) {
+bool app_confirm_pairing_press(uint32_t up_seq, bool talk_key) {
     factory_test_on_button_press();
     bool shown = prompt_shown();
     bool waiting = link_pairing_confirmation_required();
@@ -4789,7 +4791,7 @@ bool app_confirm_pairing_press(int64_t pressed_after_us, bool talk_key) {
         ESP_LOGI(TAG, "talk press didn't confirm (the prompt isn't on show, or its new hello is being answered)");
         return true;
     }
-    uint32_t session_generation = link_pairing_confirm_active_session(pressed_after_us);
+    uint32_t session_generation = link_pairing_confirm_active_session(up_seq);
     if (session_generation) {
         notify_pairing_confirmed(session_generation);
         ESP_LOGI(TAG, "talk button confirmed active pairing session");

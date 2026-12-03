@@ -24,6 +24,7 @@
 // the refresh, so photos keep their tones and the inks themselves stay exact.
 
 #include "led_status.h"
+#include "link_pairing.h"
 #include "muse_bootguard.h"
 #include "epd_panel.h"
 #include "sdkconfig.h"
@@ -293,6 +294,7 @@ static SemaphoreHandle_t s_lock;
 static bool s_image_mode;
 static bool s_image_dirty;
 static bool s_status_drawn;
+static bool s_refreshing;   // the status drawn is going to the panel now
 static const char *s_drawn_label;
 static char s_drawn_title[48];
 
@@ -399,22 +401,55 @@ static void draw_character(void) {
     }
 }
 
+// The pairing prompt is on the panel: its words drawn and refreshed. *epoch: Link's hidings counted in the same step,
+// under s_lock, which an image takes to hide the prompt (image_over_prompt), so a report made after an image hid it
+// is stale (link_pairing_prompt_presented_at).
+static bool prompt_on_show(uint32_t *epoch) {
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool on = !s_image_mode && s_status_drawn && !s_refreshing
+              && s_drawn_label == status_label(LED_STATE_PAIRING_CONFIRM_REQUIRED);
+    *epoch = link_pairing_prompt_epoch();
+    xSemaphoreGive(s_lock);
+    return on;
+}
+
+// Link's setup prompt waits for its press: it has the panel, over an image or a status that came in meanwhile, so
+// it's never left waiting for words that aren't there.
+static bool prompt_waiting(led_state_t state) {
+    return state == LED_STATE_PAIRING_CONFIRM_REQUIRED || link_pairing_confirmation_armed();
+}
+
+// While the prompt waits but isn't on the panel (a refresh that failed, or one still to come): look again this
+// often, doubling to the most.
+#define PROMPT_RETRY_MS 1000
+#define PROMPT_RETRY_MAX_MS 8000
+
 static void epd_task(void *arg) {
     (void)arg;
     stack_monitor_t stack = STACK_MONITOR_INIT;
+    int retry_ms = 0;
     for (;;) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        if (!ulTaskNotifyTake(pdTRUE, retry_ms ? pdMS_TO_TICKS(retry_ms) : portMAX_DELAY)) {
+            retry_ms = retry_ms * 2 > PROMPT_RETRY_MAX_MS ? PROMPT_RETRY_MAX_MS : retry_ms * 2;
+        }
         while (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(STATUS_SETTLE_MS))) {
         }
         char title[sizeof(s_title)];
         xSemaphoreTake(s_mutex, portMAX_DELAY);
-        const char *label = status_label(s_state);
+        led_state_t state = s_state;
         bool bench = s_bench;
         memcpy(title, s_title, sizeof(title));
         xSemaphoreGive(s_mutex);
+        bool prompt = prompt_waiting(state);
+        const char *label = status_label(prompt ? LED_STATE_PAIRING_CONFIRM_REQUIRED : state);
 
         xSemaphoreTake(s_panel_lock, portMAX_DELAY);
         xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (prompt && s_image_mode) {
+            s_image_mode = false;   // the setup prompt takes the panel from the image
+            s_image_dirty = false;
+            s_status_drawn = false;
+        }
         bool redraw = !s_image_mode && (!s_status_drawn || label != s_drawn_label
                                         || bench != s_drawn_bench || strcmp(title, s_drawn_title) != 0);
         bool full = !s_status_drawn || s_fast_refreshes >= FULL_REFRESH_EVERY;
@@ -431,6 +466,7 @@ static void epd_task(void *arg) {
             s_drawn_label = label;
             s_drawn_bench = bench;
             memcpy(s_drawn_title, title, sizeof(s_drawn_title));
+            s_refreshing = true;
         }
         xSemaphoreGive(s_lock);
         if (redraw) {
@@ -438,13 +474,22 @@ static void epd_task(void *arg) {
             if (err == ESP_OK) {
                 if (s_shown) memcpy(s_shown, s_frame, EPD_FRAME_BYTES);
                 s_fast_refreshes = full ? 0 : s_fast_refreshes + 1;
-            } else {
-                xSemaphoreTake(s_lock, portMAX_DELAY);
-                s_status_drawn = false;
-                xSemaphoreGive(s_lock);
             }
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            if (err != ESP_OK) s_status_drawn = false;
+            s_refreshing = false;
+            xSemaphoreGive(s_lock);
         }
         xSemaphoreGive(s_panel_lock);
+        uint32_t epoch;
+        if (!prompt) {
+            retry_ms = 0;
+        } else if (prompt_on_show(&epoch)) {
+            link_pairing_prompt_presented_at(epoch);   // its refresh is done: the prompt takes a press
+            retry_ms = state == LED_STATE_PAIRING_CONFIRM_REQUIRED ? 0 : PROMPT_RETRY_MAX_MS;   // held: till it ends
+        } else if (!retry_ms) {
+            retry_ms = PROMPT_RETRY_MS;   // not on the panel: drawn again until it is
+        }
         stack_monitor_poll(&stack);
     }
 }
@@ -452,6 +497,9 @@ static void epd_task(void *arg) {
 // ---- led_status.h -----------------------------------------------------------
 
 bool led_status_init(void) {
+    // A press counts once the prompt's refresh is done. Set first: a panel that fails to start never shows the
+    // prompt, so no press confirms.
+    link_pairing_set_late_prompt();
     s_panel = epd_panel_get();
     int pixel_bytes = EPD_COLOR ? 2 : 1;
     s_canvas_bytes = (size_t)EPD_W * EPD_H * pixel_bytes;
@@ -508,7 +556,12 @@ void led_status_set_state(led_state_t state) {
     bool changed = s_state != state;
     s_state = state;
     xSemaphoreGive(s_mutex);
-    if (changed) xTaskNotifyGive(s_task);
+    uint32_t epoch;
+    if (state == LED_STATE_PAIRING_CONFIRM_REQUIRED && prompt_on_show(&epoch)) {
+        link_pairing_prompt_presented_at(epoch);   // a new prompt (a takeover) over the one already on the panel
+    } else if (changed) {
+        xTaskNotifyGive(s_task);
+    }
 }
 
 void led_status_set_bench(bool on) {
@@ -544,6 +597,13 @@ bool led_status_display_round(void) {
     return false;
 }
 
+// An image is going on the panel (s_lock held, as it sets s_image_mode): a setup prompt waiting there is covered (no
+// press counts) until epd_task draws it back over the image once that refresh is done (draw_done wakes it). Hidden in
+// the same step, so a report of the prompt on show checked before it is stale.
+static void image_over_prompt(void) {
+    link_pairing_prompt_hidden();
+}
+
 bool led_status_draw_rect(int x, int y, int w, int h, const uint16_t *pixels) {
     if (!s_ready || x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > EPD_W || y + h > EPD_H) {
         return false;
@@ -554,6 +614,7 @@ bool led_status_draw_rect(int x, int y, int w, int h, const uint16_t *pixels) {
     if (!s_image_mode) {
         s_image_mode = true;
         s_status_drawn = false;
+        image_over_prompt();
         memset(s_canvas, 255, s_canvas_bytes);
     }
     for (int r = 0; r < h; r++) {
@@ -610,6 +671,10 @@ static bool draw_done(int gray_levels) {
         }
     }
     xSemaphoreGive(s_panel_lock);
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    led_state_t state = s_state;
+    xSemaphoreGive(s_mutex);
+    if (show && prompt_waiting(state)) xTaskNotifyGive(s_task);   // the setup prompt back over the image
     return err == ESP_OK;
 }
 
@@ -622,6 +687,7 @@ void led_status_draw_gray_begin(void) {
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_image_mode = true;
     s_status_drawn = false;
+    image_over_prompt();
     s_image_dirty = false;
     memset(s_canvas, 255, s_canvas_bytes);
     xSemaphoreGive(s_lock);

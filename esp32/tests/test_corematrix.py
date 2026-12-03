@@ -100,6 +100,7 @@ static inline esp_err_t esp_lcd_panel_draw_bitmap(esp_lcd_panel_handle_t p, int 
     return p->draw_bitmap(p, x0, y0, x1, y1, data);
 }
 """,
+    "cJSON.h": "#pragma once\ntypedef struct cJSON cJSON;\n",   # link_pairing.h's, unused here
     "freertos/FreeRTOS.h": "#pragma once\n#define pdTRUE 1\n#define pdPASS 1\n#define portMAX_DELAY 0xffffffffu\n"
                            "#define pdMS_TO_TICKS(x) (x)\n",
     "freertos/task.h": "#pragma once\nvoid vTaskDelay(unsigned ticks);\n"
@@ -110,10 +111,22 @@ static inline esp_err_t esp_lcd_panel_draw_bitmap(esp_lcd_panel_handle_t p, int 
 
 HARNESS = r"""
 #include <assert.h>
+#include <setjmp.h>
 #include <stdlib.h>
 #include <string.h>
 #include "driver/i2c_master.h"
 #include "matrix_status.c"
+
+/* Link's setup prompt (link_pairing.c): armed, and reported on the matrix. */
+static bool late_prompt, armed;
+static int presented;
+void link_pairing_set_late_prompt(void) { late_prompt = true; }
+bool link_pairing_confirmation_armed(void) { return armed; }
+void link_pairing_prompt_presented(void) { presented++; }
+/* matrix_task's frames: after frame k, frame_step(k); the run ends after frame_end frames. */
+static jmp_buf frames_done;
+static void (*frame_step)(int k);
+static int frame_k, frame_end;
 
 static uint8_t pm[256], ioe[256], ram[33];
 static bool pm_missing, matrix_missing, fail_reads;
@@ -124,7 +137,12 @@ void button_set_reader(button_read_cb read) { reader = read; }
 void *xSemaphoreCreateMutex(void) { return (void *)1; }
 int xSemaphoreTake(void *m, unsigned wait) { (void)wait; assert(m && !held); held = 1; return pdTRUE; }
 void xSemaphoreGive(void *m) { assert(m && held); held = 0; }
-void vTaskDelay(unsigned ticks) { (void)ticks; }
+void vTaskDelay(unsigned ticks) {
+    (void)ticks;
+    if (!frame_step) return;
+    frame_step(frame_k);
+    if (++frame_k == frame_end) longjmp(frames_done, 1);
+}
 int xTaskCreate(void (*f)(void *), const char *name, int stack, void *arg, int prio, void *out) {
     (void)f; (void)name; (void)stack; (void)arg; (void)prio; (void)out;
     tasks++;
@@ -185,6 +203,21 @@ static int count_lit(void) {
     return n;
 }
 
+/* Link's setup prompt over an image: the matrix takes the press once a frame with the "!" lit is on it (not a dark
+ * phase, not a frame that failed to go out), keeps the prompt through a status that came in meanwhile, and shows the
+ * image again once it's over. */
+static void prompt_frames(int k) {
+    switch (k) {
+    case 0: assert(!presented && count_lit() == 0); break;           /* the "!" dark: the image is gone */
+    case 1: assert(presented == 1 && lit(7, 3)); matrix_missing = true; break;
+    case 3: assert(presented == 1); matrix_missing = false;          /* the lit frame didn't go out */
+            led_status_set_state(LED_STATE_BLE_CONNECTED); break;
+    case 5: assert(presented == 2 && lit(7, 3)); armed = false; break;   /* still the prompt's */
+    case 6: assert(count_lit() == 256); break;                       /* over: the image again */
+    default: break;
+    }
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     const char *mode = argv[1];
@@ -199,7 +232,7 @@ int main(int argc, char **argv) {
     bool ok = led_status_init();
     assert(!held);
     if (pm_missing) {
-        assert(!ok && !reader && starts == 0);
+        assert(!ok && !reader && starts == 0 && late_prompt);   // no prompt confirmable unshown
         return 0;
     }
     // PM1: awake, no watchdog, G0-G2 GPIO inputs, its other bits unchanged.
@@ -221,7 +254,7 @@ int main(int argc, char **argv) {
 
     int w = 0, h = 0;
     if (matrix_missing) {
-        assert(!ok && tasks == 0);
+        assert(!ok && tasks == 0 && late_prompt);   // the "!" never lights: no press confirms a prompt
         // Matrix power is turned back off; the charge-current pin is kept.
         assert(!(ioe[0x05] & 0x08) && (ioe[0x05] & 0x04));
         static const uint8_t white[2] = {0xff, 0xff};
@@ -283,6 +316,17 @@ int main(int argc, char **argv) {
     for (int y = 0; y < 16; y++) assert(!f[y][0] && !f[y][1]);   // "!" flashes
     draw_status(f, LED_STATE_PAIRING_CONFIRM_REQUIRED, 1);
     assert(f[3][0] && f[12][0]);
+
+    assert(late_prompt);
+    memset(px, 0xff, sizeof(px));
+    assert(led_status_draw_rect(0, 0, 16, 16, (const uint16_t *)px) && count_lit() == 256);
+    led_status_set_state(LED_STATE_PAIRING_CONFIRM_REQUIRED);
+    armed = true;
+    frame_step = prompt_frames;
+    frame_end = 7;
+    if (!setjmp(frames_done)) matrix_task(NULL);
+    assert(frame_k == 7);
+    frame_step = NULL;
     for (unsigned phase = 0; phase < 16; phase++) {
         draw_status(f, LED_STATE_WIFI_CONNECTING, phase);
         int n = 0;

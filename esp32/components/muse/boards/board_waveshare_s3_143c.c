@@ -79,6 +79,7 @@ static const char *TAG = "board";
 #define I2C_SCL GPIO_NUM_48
 #define TOUCH_ADDR 0x15
 #define TOUCH_RST GPIO_NUM_16
+#define TOUCH_REG_NO_AUTO_SLEEP 0xFE   /* else the CST820 stops answering I2C when idle */
 
 #define I2S_MCLK GPIO_NUM_38
 #define I2S_BCLK GPIO_NUM_39
@@ -98,12 +99,21 @@ static const char *TAG = "board";
 
 static i2c_master_bus_handle_t s_i2c;
 static i2c_master_dev_handle_t s_touch;
+static bool s_touch_awake_due;   /* the no-auto-sleep write failed: tried again after the next read that works */
 static esp_lcd_panel_handle_t s_panel;
 static esp_lcd_panel_io_handle_t s_io;
 static lv_indev_t *s_touch_indev;
 static muse_gpio_button_t s_boot;
 static adc_oneshot_unit_handle_t s_adc;
 static adc_cali_handle_t s_cali = NULL;
+
+/* Keep the CST820 answering while idle, as the StopWatch does with the same controller: asleep, it doesn't answer
+ * until a finger wakes it, so the read before a tap fails and the first tap after a prompt shows can't confirm it. */
+static void touch_keep_awake(void)
+{
+    const uint8_t cmd[2] = { TOUCH_REG_NO_AUTO_SLEEP, 0x01 };
+    s_touch_awake_due = i2c_master_transmit(s_touch, cmd, sizeof(cmd), TOUCH_I2C_TIMEOUT_MS) != ESP_OK;
+}
 
 /* Waveshare's SH8601 init table (1.43C BSP). */
 static const sh8601_lcd_init_cmd_t lcd_init_cmds[] = {
@@ -152,6 +162,10 @@ static esp_err_t init(void)
     vTaskDelay(pdMS_TO_TICKS(200));
     ESP_RETURN_ON_ERROR(gpio_set_level(TOUCH_RST, 1), TAG, "touch rst high");
     vTaskDelay(pdMS_TO_TICKS(200));
+    touch_keep_awake();
+    if (s_touch_awake_due) {
+        ESP_LOGW(TAG, "touch not answering: keeping it awake after its next read");
+    }
 
     ESP_RETURN_ON_ERROR(muse_gpio_button_init(&s_boot, GPIO_NUM_0), TAG, "boot button");
     /* BOOT is held at flashing time; don't count a held button as a press. */
@@ -285,7 +299,11 @@ static bool get_coords(uint16_t *x, uint16_t *y)
     uint8_t reg = 0x02;
     uint8_t hdr[2] = { 0, 0 };
     if (i2c_master_transmit_receive(s_touch, &reg, 1, hdr, sizeof(hdr), TOUCH_I2C_TIMEOUT_MS) != ESP_OK) {
+        muse_input_touch_unread();   /* not read: neither a lift nor a touch for pairing's order */
         return false;
+    }
+    if (s_touch_awake_due) {
+        touch_keep_awake();
     }
     if (hdr[0] == 0 || (hdr[1] >> 6) == 0x01) {
         return false;
@@ -293,6 +311,7 @@ static bool get_coords(uint16_t *x, uint16_t *y)
     reg = 0x03;
     uint8_t pos[4] = { 0, 0, 0, 0 };
     if (i2c_master_transmit_receive(s_touch, &reg, 1, pos, sizeof(pos), TOUCH_I2C_TIMEOUT_MS) != ESP_OK) {
+        muse_input_touch_unread();
         return false;
     }
     *x = (uint16_t)(((uint16_t)(pos[0] & 0x0f) << 8) | pos[1]);
@@ -487,7 +506,7 @@ static unsigned poll_buttons(void)
             tp_own = tp_real && muse_touch_real();
             if (tp_own) {
                 tp_talking = true;
-                ev |= MUSE_BTN_TALK_PRESS | MUSE_BTN_TALK_HELD;   /* a hold, not an edge: never confirms pairing */
+                ev |= MUSE_BTN_TALK_PRESS | MUSE_BTN_TALK_HELD;   /* a hold: pairing counts it from its touch-down */
             } else if (muse_input_talk_ok(false)) {
                 tp_talking = true;
                 muse_input_touch_talk(true);

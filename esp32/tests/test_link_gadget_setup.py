@@ -1025,10 +1025,10 @@ static int confirms, windows;
 static bool config_setup_complete(void) { return set_up; }
 static bool link_pairing_confirmation_required(void) { return pending; }
 static bool ble_server_has_connection(void) { return connected; }
-static uint32_t link_pairing_confirm_active_session(int64_t pressed_after_us) {
+static uint32_t link_pairing_confirm_active_session(uint32_t up_seq) {
     /* link_pairing.c: only a session whose prompt went out (armed); the
-     * fresh-press rule is test_pairing_fresh_press's. */
-    (void)pressed_after_us;
+     * fresh-press rule is test_link_pairing_handshake's and test_pairing_fresh_press's. */
+    (void)up_seq;
     if (!pending || !armed) return 0;
     pending = armed = false;
     return 7;
@@ -1043,11 +1043,11 @@ static bool prompt_shown(void) { return shown; }
 @DISMISSES@
 static void open_setup_window(const char *why) { (void)why; windows++; }
 static void factory_test_on_button_press(void) {}
-static int64_t button_pressed_after_us(void) { return 0; }
+static uint32_t button_press_up_seq(void) { return 0; }
 static void on_button_short_press(void) {
 @BUTTON@
 }
-static bool app_confirm_pairing_press(int64_t pressed_after_us, bool talk_key) {
+static bool app_confirm_pairing_press(uint32_t up_seq, bool talk_key) {
 @TALK@
 }
 static void reset(bool s, bool p, bool a) {
@@ -1142,8 +1142,8 @@ static bool link_pairing_arm_confirmation(uint32_t g) {
     return true;
 }
 static void link_pairing_disarm_confirmation(uint32_t g) { if (g == gen) armed = false; }
-static uint32_t link_pairing_confirm_active_session(int64_t p) {
-    (void)p;
+static uint32_t link_pairing_confirm_active_session(uint32_t up_seq) {
+    (void)up_seq;
     if (state != CONFIRM || !armed) return 0;
     state = READY;
     return ++gen;
@@ -1210,7 +1210,7 @@ static BaseType_t helper_task_create(void (*fn)(void *), const char *name, int s
 static int confirms;
 static void notify_pairing_confirmed(uint32_t g) { (void)g; confirms++; }
 @APP@
-static bool app_confirm_pairing_press(int64_t pressed_after_us, bool talk_key) {
+static bool app_confirm_pairing_press(uint32_t up_seq, bool talk_key) {
 @TALK@
 }
 static bool prompt_up(void) { return !strcmp(s_setup_stage, "confirm") && led == LED_STATE_PAIRING_CONFIRM_REQUIRED; }
@@ -1284,14 +1284,19 @@ static int64_t now_ms;
 /* muse_input.c's routing of the gadget's own key (real): the update's prompt takes a press, only that; else the
  * pairing prompt's (aux_key: the second key confirms; talk_input: the talk key's goes to muse_link_confirm_press). */
 bool muse_local_press_prompting(void) { return muse_local_press_core_prompting(&w, now_ms); }
-bool muse_local_press_note(const char *what) { (void)what; return muse_local_press_core_note(&w, now_ms, false); }
+/* No update prompt is on show in these steps: its order check (muse_local_press.c) never comes into it. */
+bool muse_local_press_note(const char *what, uint32_t up_seq) {
+    (void)what; (void)up_seq;
+    return muse_local_press_core_note(&w, now_ms, false);
+}
+bool muse_local_press_on_show(void) { return muse_local_press_prompting(); }
 @BTNS@
 @UPDATE_PRESS@
 static void physical_press(unsigned down, unsigned up) {
-    unsigned own = update_prompt_press(down);
+    unsigned own = update_prompt_press(down, 0);
     if (own & MUSE_BTN_AUX_PRESS) (void)app_confirm_pairing_press(0, false);
     if (own & MUSE_BTN_TALK_PRESS) (void)app_confirm_pairing_press(0, true);
-    (void)update_prompt_press(up);
+    (void)update_prompt_press(up, 0);
 }
 /* A valid hello and its client_finished on this link: the re-setup prompt. */
 static void resetup_request(void) {
@@ -1592,7 +1597,7 @@ class LinkGadgetSetupTest(unittest.TestCase):
                 body = app[app.index(sig):]
                 funcs.append(body[:body.index("\n}\n") + 3])
         inp = (ROOT / "components/muse/muse_input.c").read_text()
-        press = inp[inp.index("static unsigned update_prompt_press(unsigned phys)"):]
+        press = inp[inp.index("static unsigned update_prompt_press(unsigned phys, uint32_t up)"):]
         press = press[:press.index("\n}\n") + 3]
         btns = "".join(l + "\n" for l in (ROOT / "components/muse/muse_board.h").read_text().splitlines()
                        if l.startswith("#define MUSE_BTN_"))

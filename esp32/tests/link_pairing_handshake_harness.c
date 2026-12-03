@@ -231,7 +231,7 @@ static void accept(bool community) {
     if (!community) verify_official_proof(r);
     assert(s_state == PAIRING_WAIT_CLIENT_FINISHED);
     assert(!link_pairing_session_confirmed() && !link_pairing_confirmation_required());
-    assert(!link_pairing_confirm_active_session(test_now));
+    assert(!link_pairing_confirm_active_session(link_pairing_confirm_seq()));
     link_pairing_mark_provisioning_active();
     assert(!link_pairing_provisioning_session_valid(0) && s_state == PAIRING_WAIT_CLIENT_FINISHED);
     cJSON_Delete(j); cJSON_Delete(r); free(reply);
@@ -292,26 +292,119 @@ static void finished_confirm_and_replay(void) {
     assert(plain && strcmp(plain,"{\"action\":\"pairing_client_finished\"}")==0); free(plain);
     assert(link_pairing_handle_client_finished());
     assert(link_pairing_confirmation_required() && !link_pairing_session_confirmed());
-    assert(!link_pairing_confirm_active_session(test_now)); // The prompt is not emitted yet.
+    // The prompt is not emitted yet: nothing confirms, even a press seen up under this count.
+    assert(!link_pairing_confirm_active_session(link_pairing_confirm_seq()));
     test_now += 1000;
     assert(link_pairing_arm_confirmation(link_pairing_session_generation()));
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
-    // A Muse Gadget: the prompt has no timer (an hour on it's still up), and one press confirms it, whenever it
-    // began.
+    // A Muse Gadget: the prompt has no timer (an hour on it's still up).
     test_now += 3600LL * 1000000LL;
-    assert(link_pairing_confirmation_required() && !link_pairing_session_confirmed());
-    assert(link_pairing_confirm_active_session(0));
-#else
-    // A press that began before the prompt was armed doesn't confirm it.
-    assert(!link_pairing_confirm_active_session(test_now - 1));
-    assert(link_pairing_confirmation_required() && !link_pairing_session_confirmed());
-    assert(link_pairing_confirm_active_session(test_now));
 #endif
+    // On every build, a press whose control was last seen up before the prompt was armed doesn't confirm it; one
+    // seen up after does.
+    assert(!link_pairing_confirm_active_session(link_pairing_confirm_seq() - 1));
+    assert(link_pairing_confirmation_required() && !link_pairing_session_confirmed());
+    assert(link_pairing_confirm_active_session(link_pairing_confirm_seq()));
     assert(link_pairing_session_confirmed());
     // A duplicate record resets the session instead of accepting nonce reuse.
     assert(strcmp(link_pairing_decrypt_command(j,&plain),"error_pairing_decrypt")==0 && !plain);
     assert(!link_pairing_session_confirmed() && s_state==PAIRING_IDLE);
     cJSON_Delete(j);
+}
+// A status display that shows the prompt only after its refresh (link_pairing_set_late_prompt): no press confirms it
+// until the display reports it on its panel, nor one seen up only before that; one seen up after does. The arming and
+// that report each read the button at once (the arm hook). A report the display checked before something hid the
+// prompt (its epoch passed) arms nothing. A hook that couldn't read the button leaves the arming waiting: no press
+// confirms it until the button task's next read under it, and the first one after does.
+static int arm_hooks, hook_confirms;
+static bool hook_reads = true;
+// The arm hook reads the button before the arming takes a press: a press tried from inside it confirms nothing.
+static bool count_arm(void) {
+    arm_hooks++;
+    hook_confirms += link_pairing_confirm_active_session(link_pairing_confirm_seq()) != 0;
+    return hook_reads;
+}
+static void late_prompt_confirms_once_presented(void) {
+    link_pairing_set_late_prompt();
+    link_pairing_set_arm_hook(count_arm);
+    cJSON *j=encrypted_finished(); char *plain=NULL;
+    assert(!link_pairing_decrypt_command(j,&plain)); free(plain); cJSON_Delete(j);
+    assert(link_pairing_handle_client_finished());
+    assert(link_pairing_arm_confirmation(link_pairing_session_generation()) && arm_hooks==1);
+    uint32_t drawing=link_pairing_confirm_seq();
+    assert(!link_pairing_confirm_active_session(drawing));   // its refresh still runs
+    link_pairing_prompt_presented();
+    assert(arm_hooks==2 && link_pairing_confirmation_required());
+    assert(!link_pairing_confirm_active_session(drawing));   // seen up only while it drew
+    link_pairing_prompt_presented();                         // reported again: nothing new
+    assert(arm_hooks==2);
+    uint32_t seen=link_pairing_prompt_epoch();
+    link_pairing_prompt_hidden();                            // an image over it: no press counts
+    assert(!link_pairing_confirm_active_session(link_pairing_confirm_seq()));
+    link_pairing_prompt_presented_at(seen);                  // checked on show before the image hid it: stale
+    assert(arm_hooks==2 && !link_pairing_confirm_active_session(link_pairing_confirm_seq()));
+    hook_reads=false;                                        // the button's read is under way elsewhere
+    link_pairing_prompt_presented();                         // back on the panel: a new arming
+    uint32_t armed=link_pairing_confirm_seq();
+    assert(arm_hooks==3 && !link_pairing_confirm_active_session(armed));   // not read under it yet
+    link_pairing_button_read(armed - 1);                     // a read from before it: still waiting
+    assert(!link_pairing_confirm_active_session(armed));
+    link_pairing_button_read(armed);                         // the button task's read under it
+    assert(!hook_confirms);
+    assert(link_pairing_confirm_active_session(armed));
+    assert(link_pairing_session_confirmed());
+    s_late_prompt=false; s_arm_hook=NULL; hook_reads=true;
+}
+// While another task holds the lock (a hello's crypto), the displays' and the button's reads never wait for it: the
+// prompt reads as armed as last seen, the epoch reads, and the button's read under an arming ends its wait; the press
+// is still decided under the lock once it's free.
+static void reads_never_wait_on_the_lock(void) {
+    cJSON *j=encrypted_finished(); char *plain=NULL;
+    assert(!link_pairing_decrypt_command(j,&plain)); free(plain); cJSON_Delete(j);
+    assert(link_pairing_handle_client_finished());
+    hook_reads=false;                                        // the arming waits for the button task's read
+    link_pairing_set_arm_hook(count_arm);
+    assert(link_pairing_arm_confirmation(link_pairing_session_generation()));
+    assert(link_pairing_confirmation_armed());
+    uint32_t armed=link_pairing_confirm_seq(), epoch=link_pairing_prompt_epoch();
+    fake_lock_elsewhere=1;
+    assert(link_pairing_confirmation_armed());
+    assert(link_pairing_prompt_epoch()==epoch);
+    link_pairing_button_read(armed);
+    fake_lock_elsewhere=0;
+    assert(link_pairing_confirm_active_session(armed));
+    s_arm_hook=NULL; hook_reads=true;
+}
+// The armed state a display reads while another task holds the lock is the one stored at its last change, through
+// every path (arm, disarm, confirm, a reset's clear, a new session's client_finished), never primed by a read.
+static bool armed_while_held(void) {
+    fake_lock_elsewhere=1;
+    bool armed=link_pairing_confirmation_armed();
+    fake_lock_elsewhere=0;
+    return armed;
+}
+static void armed_seen_follows_every_change(void) {
+    cJSON *j=encrypted_finished(); char *plain=NULL;
+    assert(!link_pairing_decrypt_command(j,&plain)); free(plain); cJSON_Delete(j);
+    assert(link_pairing_handle_client_finished());
+    assert(!armed_while_held());                             // prompt required, not armed yet
+    uint32_t generation=link_pairing_session_generation();
+    assert(link_pairing_arm_confirmation(generation));
+    assert(armed_while_held());                              // armed: the confirm screen stays up
+    link_pairing_disarm_confirmation(generation);
+    assert(!armed_while_held());
+    assert(link_pairing_arm_confirmation(generation));
+    assert(armed_while_held());
+    assert(link_pairing_confirm_active_session(link_pairing_confirm_seq()));
+    assert(!armed_while_held());                             // confirmed: not armed any more
+    accept(true);
+    j=encrypted_finished(); plain=NULL;
+    assert(!link_pairing_decrypt_command(j,&plain)); free(plain); cJSON_Delete(j);
+    assert(link_pairing_handle_client_finished());
+    assert(link_pairing_arm_confirmation(link_pairing_session_generation()));
+    assert(armed_while_held());
+    link_pairing_reset();                                    // a reset's clear_session
+    assert(!armed_while_held());
 }
 static void stale_confirmation_work_cannot_affect_replacement(void) {
     accept(true);
@@ -321,13 +414,13 @@ static void stale_confirmation_work_cannot_affect_replacement(void) {
     free(plain); cJSON_Delete(finished);
     uint32_t prompt_generation = link_pairing_handle_client_finished();
     assert(prompt_generation != 0 && link_pairing_session_is_current(prompt_generation));
-    assert(!link_pairing_confirm_active_session(test_now)); // Early press before the prompt.
+    assert(!link_pairing_confirm_active_session(link_pairing_confirm_seq())); // Early press before the prompt.
     uint32_t record_generation = 0;
     char *status = link_pairing_encrypt_status("confirm_required", NULL, prompt_generation,
                                               &record_generation);
     assert(status); free(status);
     assert(link_pairing_arm_confirmation(prompt_generation));
-    uint32_t old_generation = link_pairing_confirm_active_session(test_now);
+    uint32_t old_generation = link_pairing_confirm_active_session(link_pairing_confirm_seq());
     assert(old_generation != 0 && old_generation != prompt_generation);
     assert(!link_pairing_reset_session(prompt_generation));
     assert(!link_pairing_arm_confirmation(prompt_generation));
@@ -421,11 +514,16 @@ static void bad_takeover_hello_changes_nothing(void) {
     reject_takeover(j, "error_pairing_unavailable");
     test_bt_on_left = -1;
     assert(!link_pairing_session_is_current(prompt) && link_pairing_session_generation() == 0);
-    assert(!link_pairing_confirmation_required() && !link_pairing_confirm_active_session(test_now));
+    assert(!link_pairing_confirmation_required() && !link_pairing_confirm_active_session(link_pairing_confirm_seq()));
+    // A press whose control was seen up under an earlier arming confirms no prompt armed after it.
+    uint32_t up_seq = link_pairing_confirm_seq();
+    prompt = armed_prompt();
+    assert(!link_pairing_confirm_active_session(up_seq) && link_pairing_confirmation_required());
+    assert(link_pairing_reset_session(prompt));
     // A dismissed prompt: still waiting (its status and the link's end follow), but no press confirms it.
     prompt = armed_prompt();
     link_pairing_disarm_confirmation(prompt);
-    assert(link_pairing_confirmation_required() && !link_pairing_confirm_active_session(test_now));
+    assert(link_pairing_confirmation_required() && !link_pairing_confirm_active_session(link_pairing_confirm_seq()));
     assert(link_pairing_reset_session(prompt));
 }
 
@@ -462,7 +560,7 @@ static void timeout_status_outlives_the_keys(void) {
 
     // Confirmed, then no provision_v2 within PAIRING_TIMEOUT_US (2 minutes after the press).
     uint32_t prompt = armed_prompt();
-    uint32_t confirmed = link_pairing_confirm_active_session(test_now);
+    uint32_t confirmed = link_pairing_confirm_active_session(link_pairing_confirm_seq());
     assert(confirmed && confirmed != prompt);
     uint32_t record_generation = 0;
     char *status = link_pairing_encrypt_status("pairing_confirmed", NULL, confirmed, &record_generation);
@@ -490,7 +588,7 @@ static void timeout_status_outlives_the_keys(void) {
     // Expiry seen first by the timeout's own send (Home Link's press timer does this): sealed then, still under
     // the keys, and the BLE sender's check passes.
     prompt = armed_prompt();
-    confirmed = link_pairing_confirm_active_session(test_now);
+    confirmed = link_pairing_confirm_active_session(link_pairing_confirm_seq());
     memcpy(tx, s_tx_key, sizeof(tx));
     strcpy(session_id, s_session_id_b64);
     next = s_tx_counter;
@@ -505,7 +603,7 @@ static void timeout_status_outlives_the_keys(void) {
     // A failed Wi-Fi join keeps the session for a retry (app.c extends the provisioning deadline); no retry in
     // time ends it the same way.
     prompt = armed_prompt();
-    confirmed = link_pairing_confirm_active_session(test_now);
+    confirmed = link_pairing_confirm_active_session(link_pairing_confirm_seq());
     uint32_t provisioning = link_pairing_mark_provisioning_active();
     assert(provisioning && link_pairing_extend_provisioning_deadline(provisioning));
     memcpy(tx, s_tx_key, sizeof(tx));
@@ -522,13 +620,13 @@ static void timeout_status_outlives_the_keys(void) {
 
     // A reset before the send drops it, and so does a new hello.
     prompt = armed_prompt();
-    confirmed = link_pairing_confirm_active_session(test_now);
+    confirmed = link_pairing_confirm_active_session(link_pairing_confirm_seq());
     test_now += PAIRING_TIMEOUT_US + 1;
     assert(!link_pairing_session_confirmed() && s_timeout_record);
     link_pairing_reset();
     assert(!s_timeout_record && !link_pairing_encrypt_status("pairing_confirm_timeout", NULL, confirmed, NULL));
     prompt = armed_prompt();
-    confirmed = link_pairing_confirm_active_session(test_now);
+    confirmed = link_pairing_confirm_active_session(link_pairing_confirm_seq());
     test_now += PAIRING_TIMEOUT_US + 1;
     assert(!link_pairing_session_confirmed() && s_timeout_record);
     accept(true);
@@ -554,7 +652,7 @@ static void timeout_status_outlives_the_keys(void) {
     strcpy(session_id, s_session_id_b64);
     next = s_tx_counter;
     test_now += PAIRING_CONFIRM_TIMEOUT_US + 1;
-    assert(!link_pairing_confirm_active_session(test_now) && s_state == PAIRING_IDLE);
+    assert(!link_pairing_confirm_active_session(link_pairing_confirm_seq()) && s_state == PAIRING_IDLE);
     status = link_pairing_encrypt_status("pairing_confirm_timeout", NULL, prompt, NULL);
     assert(status);
     phone_opens(status, tx, session_id, next, timeout);
@@ -578,7 +676,7 @@ static uint32_t begin_provisioning(void) {
     free(plain); cJSON_Delete(finished);
     uint32_t generation = link_pairing_handle_client_finished();
     assert(link_pairing_arm_confirmation(generation));
-    assert(link_pairing_confirm_active_session(test_now));
+    assert(link_pairing_confirm_active_session(link_pairing_confirm_seq()));
     generation = link_pairing_mark_provisioning_active();
     assert(generation && link_pairing_provisioning_session_valid(generation));
     return generation;
@@ -823,8 +921,14 @@ int main(int argc, char **argv) {
     assert(link_pairing_confirmation_required() && s_state==PAIRING_CONFIRM_REQUIRED);
     assert(link_pairing_reset_session(link_pairing_session_generation()) && s_state==PAIRING_IDLE);
 #else
-    assert(!link_pairing_confirm_active_session(test_now) && s_state==PAIRING_IDLE);
+    assert(!link_pairing_confirm_active_session(link_pairing_confirm_seq()) && s_state==PAIRING_IDLE);
 #endif
+    accept(true);
+    late_prompt_confirms_once_presented();
+    accept(true);
+    reads_never_wait_on_the_lock();
+    accept(true);
+    armed_seen_follows_every_change();
     accept(true);
     test_now += PAIRING_CLIENT_FINISHED_TIMEOUT_US+1;
     assert(!link_pairing_handle_client_finished() && s_state==PAIRING_IDLE);
