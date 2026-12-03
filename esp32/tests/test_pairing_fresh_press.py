@@ -47,6 +47,7 @@ def block(source, start, end):
 
 MUSE_HARNESS = r'''
 #include <assert.h>
+#include "muse_touch_cache.h"
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -123,6 +124,39 @@ static const muse_link_ops_t ops = { .talk_press = link_press, .confirm_dismiss 
 static const char *TAG = "muse_link";
 #define ESP_LOGI(tag, ...) ((void)(tag))
 #define ESP_LOGD(tag, ...) ((void)(tag))
+typedef int portMUX_TYPE;
+#define portMUX_INITIALIZER_UNLOCKED 0
+#define portENTER_CRITICAL(m) ((void)(m))
+#define portEXIT_CRITICAL(m) ((void)(m))
+/* muse_input.c's input task and the lock its polls run under: a case can hold it (a poll under way on the input
+ * task), so a showing's arming can't read the keys itself and asks the input task to poll at once (armed_poll). */
+typedef int SemaphoreHandle_t;
+typedef int TaskHandle_t;
+typedef unsigned TickType_t;
+#define portMAX_DELAY 0xffffffffu
+#define pdTRUE 1
+#define pdMS_TO_TICKS(ms) ((TickType_t)(ms))
+static bool poll_busy;
+static int xSemaphoreTakeRecursive(SemaphoreHandle_t lock, TickType_t wait) { (void)lock; (void)wait; return !poll_busy; }
+static void xSemaphoreGiveRecursive(SemaphoreHandle_t lock) { (void)lock; }
+static TaskHandle_t s_input = 1;
+static void xTaskNotifyGive(TaskHandle_t task) { (void)task; }
+static atomic_bool s_arm_poll;
+void muse_input_prompt_armed(void);
+void muse_input_key_unsettled(void);
+void muse_link_prompt_hidden(void);
+/* muse_touch.c's read on LVGL fakes (TOUCH_READ below): the panel's own reading, and a bench press's. */
+#define LV_INDEV_STATE_RELEASED 0
+#define LV_INDEV_STATE_PRESSED 1
+typedef struct { int unused; } lv_indev_t;
+typedef struct { int32_t x, y; } lv_point_t;
+typedef struct { lv_point_t point; int state; bool continue_reading; } lv_indev_data_t;
+typedef void (*lv_indev_read_cb_t)(lv_indev_t *, lv_indev_data_t *);
+typedef struct { bool (*wanted)(void); void (*sample)(bool pressed, uint16_t x, uint16_t y); } muse_touch_sink_t;
+static void muse_input_user_touch(void) {}
+static bool muse_passcode_locked(void) { return false; }
+#include "muse_touch_script.h"
+#include "muse_touch_log.h"
 '''
 
 MUSE_CASES = r'''
@@ -131,6 +165,8 @@ static unsigned key_poll(void) { return muse_gpio_button_poll(&btn); }
 /* A source with no up samples of its own (a latched edge, a queued event): its press, first seen at a poll. */
 static unsigned latched;
 static unsigned latched_poll(void) { unsigned e = latched; latched = 0; return e; }
+/* A key line whose sample never agrees with its debounced state, and a latched source beside it. */
+static unsigned noisy_poll(void) { muse_input_key_unsettled(); return latched_poll(); }
 /* One poll of the input task (poll_keys(), then the talk key's path). */
 static void poll_once(void) {
     uint32_t up;
@@ -138,17 +174,24 @@ static void poll_once(void) {
     s_up_seq = s_key_up_seq = up;
     if (ev) talk_button(ev);
 }
+/* The poll a showing's arming asks for at once (muse_input_prompt_armed), if it asked. */
+static void armed_poll(void) {
+    if (atomic_exchange(&s_arm_poll, false)) {
+        poll_once();
+    }
+}
 /* The input task's 10 ms poll, from `from` to `to` ms. */
 static void run(int64_t from, int64_t to) {
     for (int64_t ms = from; ms < to; ms += 10) {
         clock_us = ms * 1000;
+        armed_poll();
         poll_once();
     }
 }
 /* Link arms its prompt (the state becomes MUSE_LINK_CONFIRM; a screen draws it), then its first frame on the
  * screen arms Muse's showing; another phone's takeover arms a new one under the prompt already up. */
 static void prompt_up(void) { link_arms++; pending = armed = true; muse_link_set_state(MUSE_LINK_CONFIRM); }
-static void prompt_shows(void) { muse_link_prompt_shown(); }
+static void prompt_shows(void) { muse_link_prompt_shown(); armed_poll(); }
 static void prompt(int64_t ms) { (void)ms; prompt_up(); prompt_shows(); }
 /* A touch talk press last seen up at `up`, reported now as `ev`. */
 static void touch(unsigned ev, uint32_t up) { s_up_seq = up; talk_button(ev); }
@@ -161,6 +204,7 @@ static void touch_read(bool down) {
     talk_button(ev);
 }
 static void reset(void) {
+    s_poll_lock = 1; poll_busy = false; s_armed_events = 0; latched = 0;
     memset(&btn, 0, sizeof(btn)); level = 1; board.touch = false; board.poll_buttons = key_poll;
     s_talk_down = false;
     muse_link_set_prompt_ui();
@@ -170,24 +214,54 @@ static void reset(void) {
     run(0, 50); talk_button(MUSE_BTN_TALK_RELEASE);   /* clear talk_input's swallow */
 }
 
-/* Pressed just before the prompt: the press is still debouncing when the prompt arms and is reported after it, but
- * its key was last seen up before the prompt showed: it confirms nothing and never talks; the next press does. */
+/* A press starts at its debounced edge, and counts from the last sample that read its key up. Pressed just before the
+ * prompt arms (one sample in, the arming's read down too), its edge lands after the prompt but it was last read up
+ * before it: it confirms nothing and never talks; let go and pressed again, it confirms. One whose contacts bounce open
+ * at the arming's read was read up under it: it confirms (the tolerance, its contact bounce). One whose edge landed
+ * before the prompt (debounced down at the arm) confirms nothing, nor does a bounce up while it's held (no release);
+ * the next press does. */
 static void debouncing_when_the_prompt_arms(void) {
     reset();
     run(50, 1000);
     level = 0;                 /* the press starts */
     run(1000, 1010);           /* one sample in */
-    prompt(1005);
-    run(1010, 1500);           /* its edge lands at 1020 ms, after the prompt */
+    prompt(1005);              /* the arming's read: down */
+    run(1010, 1500);           /* its edge lands at 1020 ms, after the prompt's read */
     assert(!confirms && pending && !downs);
     level = 1; run(1500, 1600);
     assert(!ups && !s_talk_down);
     level = 0; run(1600, 1700);
     assert(confirms == 1 && !pending && !downs);
+
+    reset();
+    run(50, 1000);
+    level = 0; run(1000, 1010);   /* one sample in */
+    level = 1; prompt(1005);      /* a bounce open as the prompt arms */
+    level = 0; run(1010, 1500);
+    assert(confirms == 1 && !pending && !downs);
+
+    reset();
+    run(50, 1000);
+    level = 0; run(1000, 1030);   /* debounced down at 1020 ms: a talk press */
+    assert(downs == 1);
+    prompt_up();
+    level = 1;                    /* a bounce up just as the prompt arms... */
+    muse_link_prompt_shown();
+    level = 0;                    /* ...and down again */
+    run(1030, 1500);
+    assert(!confirms && pending);
+    level = 1; run(1500, 1600);
+    level = 0; run(1600, 1700);
+    assert(confirms == 1 && !pending);
 }
 
-/* The input task stalls: a press made before the prompt is reported after it (a debounced key, and a source with
- * no up samples whose press is first seen at the next poll): neither confirms; the next press does. */
+/* The input task stalls: a key held from before the prompt is first sampled by the arming's own read, down, while its
+ * debounced state is still the stale up from before the stall: that read is no up evidence, so its press counts from
+ * before the prompt and confirms nothing, and never talks; let go and pressed again, it confirms. A key let go during
+ * the stall, still debounced down, is first read up by the arming's read: the prompt takes no press until its release
+ * has debounced (the input task's next polls), then one press confirms; pressed again before that, it confirms
+ * nothing, and let go and pressed once more, it confirms. A click a latched source holds from before the prompt is
+ * first seen at the poll after it: it confirms nothing; the next click does. */
 static void stalled_input(void) {
     reset();
     run(50, 1000);
@@ -195,6 +269,30 @@ static void stalled_input(void) {
     prompt(1100);
     run(1500, 1600);
     assert(!confirms && pending && !downs);
+    level = 1; run(1600, 1700);
+    assert(!ups && !s_talk_down);
+    level = 0; run(1700, 1800);
+    assert(confirms == 1 && !pending && !downs);
+
+    reset();
+    level = 0; run(50, 1000);  /* held: debounced down */
+    assert(downs == 1);
+    level = 1;                 /* let go at 1000 ms; no poll runs until 1500 ms */
+    prompt(1100);              /* the arming's read: up, its debounced state still down */
+    assert(pending && !muse_link_prompt_armed());
+    run(1500, 1510);
+    assert(!muse_link_prompt_armed());
+    run(1510, 1520);           /* the release debounced: armed */
+    assert(muse_link_prompt_armed());
+    level = 0; run(1520, 1600);
+    assert(confirms == 1 && !pending);
+
+    reset();
+    level = 0; run(50, 1000);
+    level = 1;
+    prompt(1100);
+    level = 0; run(1500, 1600);   /* pressed again before the release debounced */
+    assert(!confirms && pending);
     level = 1; run(1600, 1700);
     level = 0; run(1700, 1800);
     assert(confirms == 1 && !pending);
@@ -268,19 +366,209 @@ static void screen_confirm_only(void) {
     assert(!ups && pending);
 }
 
-/* Another phone's prompt replaces the first while a press debounces: that press confirms neither (it was seen up
- * under the first); a press after the new prompt shows confirms the new one. */
+/* Armed with the key up and no poll due before the press: the poll the arming asks for reads the key up under it, so
+ * the press, made at once, confirms; so does a click a latched source reports at its next read (its arming's read
+ * found nothing latched: the click began after it). */
+static bool failing_touch_read(void) { muse_input_touch_unread(); touch_read(false); return true; }
+static void no_lockout(void) {
+    reset();
+    run(50, 1000);
+    prompt(1005);              /* between polls; the key read up at once */
+    level = 0;                 /* pressed before the next poll is due */
+    run(1010, 1100);
+    assert(confirms == 1 && !pending && !downs);
+
+    reset();
+    board.poll_buttons = latched_poll;
+    run(50, 1000);
+    prompt(1005);
+    latched = MUSE_BTN_TALK_PRESS | MUSE_BTN_TALK_RELEASE;   /* a click before the next poll */
+    run(1010, 1020);
+    assert(confirms == 1 && !pending);
+
+    /* A touch panel whose reads fail (asleep, unplugged): the keys never wait for it, so one key press confirms. A
+     * failed read is no lift: a tap needs a read with no finger under the prompt first, then one tap confirms. */
+    reset();
+    board.touch = true;
+    muse_input_set_arm_touch_read(failing_touch_read);
+    run(50, 1000);
+    prompt(1005);
+    assert(muse_link_prompt_armed() && !muse_input_touch_now());
+    level = 0; run(1010, 1100);
+    assert(confirms == 1 && !pending && !downs);
+
+    reset();
+    board.touch = true;
+    touch_read(false);         /* no finger, before the prompt */
+    prompt(1005);
+    touch_read(true);          /* the panel answers again with a finger on it: no lift read under the prompt */
+    assert(!confirms && pending);
+    touch_read(false); touch_read(true);
+    assert(confirms == 1 && !pending && !downs);
+    muse_input_set_arm_touch_read(NULL);
+
+    /* A key line that never settles (noise across keys, each changing in turn) holds the prompt only a few polls. */
+    reset();
+    board.poll_buttons = noisy_poll;
+    run(50, 1000);
+    prompt(1005);
+    assert(pending && !muse_link_prompt_armed());
+    run(1010, 1060);
+    assert(muse_link_prompt_armed());
+    latched = MUSE_BTN_TALK_PRESS | MUSE_BTN_TALK_RELEASE;
+    run(1060, 1070);
+    assert(confirms == 1 && !pending);
+}
+
+/* The input task is busy as the prompt arms, and doesn't poll again until after the press: the arming's own read of
+ * the keys (muse_input_prompt_armed) found the key up under it, so the press confirms; so does a latched click. The
+ * arming's read can be the sample that ends a press's debounce: its edge reaches the input task's next poll, still a
+ * press from before. If a poll under way holds the keys, the prompt isn't armed until the input task's next poll (at
+ * once) has read them under it: a click latched before that poll confirms nothing, the next one does. */
+static void busy_when_armed(void) {
+    reset();
+    run(50, 1000);
+    prompt_up(); muse_link_prompt_shown();   /* armed at 1005 ms; the input task's next poll is at 1100 ms */
+    level = 0;                               /* pressed before it */
+    run(1100, 1200);
+    assert(confirms == 1 && !pending && !downs);
+
+    reset();
+    board.poll_buttons = latched_poll;
+    run(50, 1000);
+    prompt_up(); muse_link_prompt_shown();
+    latched = MUSE_BTN_TALK_PRESS | MUSE_BTN_TALK_RELEASE;
+    run(1100, 1110);
+    assert(confirms == 1 && !pending);
+
+    reset();
+    run(50, 1000);
+    level = 0; run(1000, 1020);              /* two samples down: the arming's read is the third */
+    prompt_up(); muse_link_prompt_shown();
+    assert(s_armed_events == MUSE_BTN_TALK_PRESS);
+    run(1100, 1200);
+    assert(!confirms && pending && !downs && !s_armed_events);
+    level = 1; run(1200, 1300);
+    level = 0; run(1300, 1400);
+    assert(confirms == 1 && !downs);
+
+    reset();
+    run(50, 1000);
+    poll_busy = true;
+    prompt_up(); muse_link_prompt_shown();
+    poll_busy = false;
+    assert(atomic_load(&s_arm_poll) && !muse_link_prompt_armed());   /* not armed: its keys aren't read yet */
+    armed_poll();
+    assert(muse_link_prompt_armed());
+    level = 0; run(1010, 1100);
+    assert(confirms == 1);
+
+    reset();
+    board.poll_buttons = latched_poll;
+    run(50, 1000);
+    poll_busy = true;
+    prompt_up(); muse_link_prompt_shown();
+    poll_busy = false;
+    latched = MUSE_BTN_TALK_PRESS | MUSE_BTN_TALK_RELEASE;   /* a click before the keys' read */
+    assert(muse_link_bench_confirm() && !confirms);           /* nothing confirms before it */
+    armed_poll();                                             /* that read: the click, from before it */
+    assert(!confirms && pending && muse_link_prompt_armed());
+    latched = MUSE_BTN_TALK_PRESS | MUSE_BTN_TALK_RELEASE;
+    run(1010, 1020);
+    assert(confirms == 1 && !pending);
+}
+
+/* A panel polled on a task of its own, whose LVGL read returns the last poll (muse_touch_cache.h: S3 1.46, Watcher).
+ * The arming's touch read gets the cached sample: the keys arm the prompt at once, but the touch isn't read under it
+ * until that task has read the panel. The finger goes down just before the prompt arms, before that task polls again:
+ * the cached lift counts only from the showing read before that poll, so the touch confirms nothing. A failed poll is
+ * no read and no lift. Once the task reads the panel up under the prompt, a tap confirms. With no finger, the touch is
+ * read under the prompt at that task's read and the first tap after confirms. */
+static muse_touch_cache_t cache;
+static void cache_poll(bool ok, bool finger, int64_t ms) {
+    muse_touch_cache_poll(&cache, ok, finger, ms * 1000, 40, muse_link_prompt_seq());
+}
+static void lvgl_read(void) { muse_input_touch_cached(cache.up_seq, cache.read_seq); touch_read(cache.down); }
+static bool arm_lvgl_read(void) { lvgl_read(); return true; }
+static void cached_touch(void) {
+    reset();
+    board.touch = true;
+    muse_input_set_arm_touch_read(arm_lvgl_read);
+    memset(&cache, 0, sizeof(cache));
+    cache_poll(true, false, 100); lvgl_read();    /* no finger, under the showing before the prompt */
+    prompt_up(); muse_link_prompt_shown();         /* the finger is down already; the arming reads the cache */
+    assert(muse_link_prompt_armed() && !muse_input_touch_now());   /* the keys read; the touch not under it yet */
+    cache_poll(false, true, 110); lvgl_read();    /* a failed poll */
+    assert(!muse_input_touch_now());
+    cache_poll(true, true, 120); lvgl_read();     /* the poller sees it, under the prompt */
+    assert(muse_input_touch_now() == muse_link_prompt_seq() && !confirms && pending);
+    for (int64_t ms = 130; ms < 300; ms += 10) {  /* the panel stops answering: no lift */
+        cache_poll(false, false, ms);
+        lvgl_read();
+    }
+    assert(cache.down && !confirms);
+    cache_poll(true, false, 300); cache_poll(true, false, 350); lvgl_read();   /* lifted, read under the prompt */
+    assert(!cache.down && !confirms);
+    cache_poll(true, true, 400); lvgl_read();
+    assert(confirms == 1 && !pending);
+
+    reset();
+    board.touch = true;
+    memset(&cache, 0, sizeof(cache));
+    cache_poll(true, false, 100); lvgl_read();
+    prompt_up(); muse_link_prompt_shown();
+    assert(!muse_input_touch_now());
+    cache_poll(true, false, 110); lvgl_read();    /* its poller's read now (the LVGL read woke it): no finger */
+    assert(muse_input_touch_now() == muse_link_prompt_seq());
+    cache_poll(true, true, 120); lvgl_read();     /* the first tap */
+    assert(confirms == 1 && !pending);
+    muse_input_set_arm_touch_read(NULL);
+}
+
+/* A finger down on the glass since before the prompt, and a bench press made while it stays (muse_touch.c's read): the
+ * script's lift is no lift of that finger, so the finger still counts from before the prompt; once it really lifts,
+ * a touch counts from the prompt's showing. */
+static bool finger_down;
+static void panel_read(lv_indev_t *indev, lv_indev_data_t *data) {
+    (void)indev;
+    data->state = finger_down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+}
+static void lvgl(int64_t ms) {
+    static lv_indev_t indev;
+    lv_indev_data_t d = { .state = LV_INDEV_STATE_RELEASED };
+    clock_us = ms * 1000;
+    read_cb(&indev, &d);
+}
+static void scripted_touch(void) {
+    reset();
+    s_board_read = panel_read;
+    finger_down = false; lvgl(100);
+    finger_down = true; lvgl(130);              /* down before the prompt */
+    uint32_t before = muse_input_touch_press_seq();
+    prompt_up(); muse_link_prompt_shown();
+    muse_touch_script_arm(&s_press, 10, 10, 10, 10, 80, 200 * 1000);   /* a bench tap from 200 ms */
+    for (int64_t ms = 200; ms < 600; ms += 30) lvgl(ms);
+    assert(!s_press.armed && muse_touch_real());
+    assert(muse_input_touch_press_seq() == before);   /* the finger, still down: from before the prompt */
+    finger_down = false; lvgl(630);
+    finger_down = true; lvgl(660);
+    assert(muse_input_touch_press_seq() == muse_link_prompt_seq());
+}
+
+/* Another phone's prompt replaces the first while a press debounces (one sample in as the new one arms): its key was
+ * last read up before the new prompt, so it confirms neither; let go and pressed again, it confirms the new one. */
 static void replaced_prompt(void) {
     reset();
     prompt(1000);
     run(50, 1400);
     level = 0; run(1400, 1410);
+    uint32_t first = link_arms;
     prompt(1415);              /* another phone, mid-debounce */
     run(1410, 1600);
-    assert(!confirms && pending);
+    assert(!confirms && pending && link_arms == first + 1);
     level = 1; run(1600, 1700);
     level = 0; run(1700, 1800);
-    assert(confirms == 1 && !pending);
+    assert(confirms == 1 && !pending && link_arms == first + 1);
 
     /* Link's takeover under a prompt still on show (no new frame yet): disarmed until it shows again. */
     reset();
@@ -1292,6 +1580,10 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "stalled")) stalled_input();
     else if (!strcmp(argv[1], "quick")) quick_release_and_press();
     else if (!strcmp(argv[1], "after")) press_after_the_prompt();
+    else if (!strcmp(argv[1], "no_lockout")) no_lockout();
+    else if (!strcmp(argv[1], "busy")) busy_when_armed();
+    else if (!strcmp(argv[1], "cached_touch")) cached_touch();
+    else if (!strcmp(argv[1], "scripted_touch")) scripted_touch();
     else if (!strcmp(argv[1], "replaced")) replaced_prompt();
     else if (!strcmp(argv[1], "close_only")) close_control_only();
     else if (!strcmp(argv[1], "screen_only")) screen_confirm_only();
@@ -1513,6 +1805,42 @@ static const muse_link_ops_t ops = { .talk_press = link_press, .confirm_seq = li
 static volatile muse_link_state_t s_state = MUSE_LINK_BOOT;
 bool muse_link_bench_confirm(void);
 bool muse_link_confirm_dismiss(void);
+typedef int portMUX_TYPE;
+#define portMUX_INITIALIZER_UNLOCKED 0
+/* The lock's sections: a case can run another task's step inside one (racing). */
+static void (*racing)(void);
+static int race_after;
+static void race_point(void) {
+    if (racing && --race_after == 0) {
+        void (*r)(void) = racing;
+        racing = NULL;
+        r();
+    }
+}
+#define portENTER_CRITICAL(m) ((void)(m))
+#define portEXIT_CRITICAL(m) ((void)(m), race_point())
+/* muse_input.c's read as a showing arms (modelled): no keys here, so the keys' part arms it at once; the UI's touch
+ * read, if it set one, is the touch's own part (muse_input_touch_sample's real read), which the keys never wait for. */
+void muse_input_prompt_armed(void);
+void muse_link_prompt_hidden(void);
+void muse_link_prompt_read(uint32_t seq);
+uint32_t muse_link_prompt_seq(void);
+void muse_input_set_arm_touch_read(bool (*read)(void));
+static bool (*arm_touch_read_cb)(void);
+void muse_input_set_arm_touch_read(bool (*read)(void)) { arm_touch_read_cb = read; }
+#define ARM_KEYS 1u
+#define ARM_TOUCH 2u
+static unsigned arm_wait;
+static uint32_t arm_seq;
+static void arm_source_read(unsigned src, uint32_t seq) {
+    if ((arm_wait & src) && (int32_t)(seq - arm_seq) >= 0) arm_wait &= ~src;
+}
+void muse_input_prompt_armed(void) {
+    arm_seq = muse_link_prompt_seq();
+    arm_wait = ARM_TOUCH;
+    muse_link_prompt_read(arm_seq);   /* the keys' read */
+    if (!arm_touch_read_cb || !arm_touch_read_cb()) arm_source_read(ARM_TOUCH, arm_seq);
+}
 '''
 
 COVER_CASES = r'''
@@ -1591,9 +1919,50 @@ static void taken_over(void) {
     assert(muse_link_confirm_key_press(muse_link_prompt_seq()) && confirms == 1);
 }
 
+/* Another phone's takeover lands between a press's check of the showing and its use of Link's arming (it arms Link
+ * anew and its showing goes up): the press checked the old showing and passes that showing's arming, which Link no
+ * longer has, so it confirms nothing; the next press confirms the takeover. */
+static void takeover(void) {
+    link_arms++;
+    muse_link_set_state(MUSE_LINK_CONFIRM);
+    muse_link_prompt_shown();
+}
+static void racing_takeover(void) {
+    muse_link_set_state(MUSE_LINK_UNPAIRED);
+    confirms = 0;
+    muse_link_set_prompt_ui();
+    muse_link_set_state(MUSE_LINK_CONFIRM);
+    muse_link_prompt_shown();
+    uint32_t up = muse_link_prompt_seq();
+    racing = takeover;
+    race_after = 2;   /* after the press's own snapshot (its lock's second section) */
+    assert(muse_link_confirm_key_press(up) && !confirms && !racing);
+    assert(muse_link_prompt_armed() && muse_link_prompt_seq() != up);
+    assert(muse_link_confirm_key_press(muse_link_prompt_seq()) && confirms == 1);
+}
+
+/* Muse's state left its prompt (a status came in) while Link still waits: no showing orders a press then, so even one
+ * seen up under the last showing passes no arming Link has, and confirms nothing. */
+static void off_the_prompt(void) {
+    muse_link_set_state(MUSE_LINK_UNPAIRED);
+    confirms = 0;
+    muse_link_set_prompt_ui();
+    muse_link_set_state(MUSE_LINK_CONFIRM);
+    muse_link_prompt_shown();
+    uint32_t up = muse_link_prompt_seq();
+    muse_link_set_state(MUSE_LINK_PAIRING);
+    assert(muse_link_confirm_key_press(up) && !confirms);
+    assert(muse_link_talk_press(up) && !confirms);
+    muse_link_set_state(MUSE_LINK_CONFIRM);   /* back on its prompt: armed again at its next showing */
+    muse_link_prompt_shown();
+    assert(muse_link_confirm_key_press(muse_link_prompt_seq()) && confirms == 1);
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
-    if (!strcmp(argv[1], "screen")) covered_on_a_screen();
+    if (!strcmp(argv[1], "racing")) racing_takeover();
+    else if (!strcmp(argv[1], "off_the_prompt")) off_the_prompt();
+    else if (!strcmp(argv[1], "screen")) covered_on_a_screen();
     else if (!strcmp(argv[1], "no_screen")) covered_without_a_screen_that_arms_it();
     else if (!strcmp(argv[1], "asleep")) a_waking_press_confirms_nothing();
     else if (!strcmp(argv[1], "taken_over")) taken_over();
@@ -1630,6 +1999,10 @@ void muse_link_prompt_hidden(void);
 muse_link_state_t muse_link_state(void);
 bool muse_link_confirm_key_press(uint32_t up_seq);
 uint32_t muse_link_prompt_seq(void);
+bool muse_link_prompt_armed(void);
+void muse_input_touch_sample(bool down, uint32_t seq);
+uint32_t muse_input_touch_press_seq(void);
+void muse_input_set_arm_touch_read(bool (*read)(void));
 int link_confirms(void);
 }
 typedef uint32_t TickType_t;
@@ -1649,11 +2022,13 @@ static size_t test_strlcpy(char *d, const char *s, size_t n) {
 using QueueHandle_t = int;
 using TaskHandle_t = int;
 struct Mutex {};
+using SemaphoreHandle_t = Mutex *;
 static Mutex the_mutex, *s_image_mutex = &the_mutex;
-static void xSemaphoreTake(Mutex *, TickType_t) {}
+static bool touch_busy;   /* touch_task's read holds the panel */
+static int xSemaphoreTake(Mutex *, TickType_t) { return !touch_busy; }
 static void xSemaphoreGive(Mutex *) {}
 static int g_w = 480, g_h = 800;
-static TaskHandle_t s_task = 1;
+static TaskHandle_t s_task = 1, s_touch_task = 2;
 static std::atomic<bool> s_paused{}, s_dark{}, s_draw_now{}, s_want_face{}, s_face_active{true}, s_image_shown{};
 static std::atomic<bool> s_need_clean{};
 static std::atomic<uint32_t> s_navigation_epoch{}, s_presented_epoch{};
@@ -1684,8 +2059,11 @@ static void muse_ble_status(muse_ble_status_t *b) {
 static void muse_hatch_status(muse_hatch_status_t *h) { h->state = MUSE_HATCH_NOT_SET; }   /* a first setup */
 static int text_width(FontId, const char *t, int = 0) { return 8 * (int)strlen(t); }
 static int fake_mic(void) { return 0; }
-static struct { int (*audio_init)(void), (*mic_init)(void); bool touch_talk, touch; const char *talk_button; int frame_ms; }
-    board = {nullptr, fake_mic, true, true, "talk", 250}, *muse_board = &board;
+static bool finger;   /* on the panel, for the board's touch read */
+static bool fake_touch_read(int16_t *x, int16_t *y) { *x = 240; *y = 400; return finger; }
+static struct { int (*audio_init)(void), (*mic_init)(void); bool touch_talk, touch; const char *talk_button; int frame_ms;
+                bool (*touch_read)(int16_t *, int16_t *); }
+    board = {nullptr, fake_mic, true, true, "talk", 250, fake_touch_read}, *muse_board = &board;
 static muse_power_t muse_state_power(void) { return {-1, true, false}; }
 static muse_mode_t muse_state_mode(float *t) { if (t) *t = 0; return MUSE_MODE_IDLE; }
 static float muse_state_progress(void) { return 0; }
@@ -1730,7 +2108,10 @@ static uint32_t ulTaskNotifyTake(int, TickType_t) {
     ticks += 1000;
     return 1;
 }
-static void tap(void) { touch_sample(true, 240, 400); touch_sample(false, 240, 400); }
+/* touch_task's read of the panel (touch_read_once: muse_input.c's sample, real, then the UI's). */
+static void read(bool down) { finger = down; touch_read_once(); }
+/* A tap, after the touch task's idle read with no finger. */
+static void tap(void) { read(false); read(true); read(false); }
 /* The panel's refresh: a tap may land while it runs (before the frame it brings is on show). */
 static std::function<void()> during_refresh;
 static int presents;
@@ -1750,6 +2131,8 @@ static void run(void) {
 int main(int argc, char **argv) {
     assert(argc == 2);
     muse_link_set_prompt_ui();   /* the e-paper UI's muse_ui_start */
+    s_touch_lock = &the_mutex;
+    muse_input_set_arm_touch_read(arm_touch_read);
     muse_link_set_state(MUSE_LINK_UNPAIRED);
     if (!strcmp(argv[1], "first_frame")) {
         steps = {
@@ -1778,6 +2161,39 @@ int main(int argc, char **argv) {
             [] {
                 assert(s_drawn.confirm && !link_confirms());
                 tap();
+                assert(link_confirms() == 1);
+            },
+        };
+    } else if (!strcmp(argv[1], "pressed_before")) {
+        steps = {
+            [] { muse_link_set_state(MUSE_LINK_CONFIRM); read(false); finger = true; },   /* down, unread, before the frame */
+            [] {
+                assert(s_drawn.confirm);
+                read(true);                               /* touch_task's first read of it, after the prompt armed */
+                assert(!link_confirms());
+                read(false);
+            },
+            [] { tap(); assert(link_confirms() == 1); },
+        };
+    } else if (!strcmp(argv[1], "no_read_till_the_tap")) {
+        /* No read of touch_task's between the prompt's frame and the tap (it's held up): the read as the prompt arms
+         * saw no finger under it, so the tap confirms; a finger already on the panel then doesn't. */
+        steps = {
+            [] { read(false); muse_link_set_state(MUSE_LINK_CONFIRM); },
+            [] { assert(s_drawn.confirm); read(true); read(false); assert(link_confirms() == 1); },
+        };
+    } else if (!strcmp(argv[1], "read_under_way")) {
+        /* touch_task's read holds the panel as the prompt arms: the prompt arms for the keys at once, and a touch counts
+         * only from touch_task's next read under it: a finger that read finds down confirms nothing, and the first tap
+         * after a read with no finger confirms. */
+        steps = {
+            [] { read(false); touch_busy = true; muse_link_set_state(MUSE_LINK_CONFIRM); },
+            [] {
+                assert(s_drawn.confirm && muse_link_prompt_armed());
+                touch_busy = false;
+                read(true); read(false);                  /* touch_task's first read, under the prompt, finds a finger */
+                assert(!link_confirms());
+                read(true); read(false);
                 assert(link_confirms() == 1);
             },
         };
@@ -1824,7 +2240,23 @@ int gpio_get_level(int gpio) {
         if (clock_us >= press_from_us[i] && clock_us < press_to_us[i]) return 0;
     return 1;
 }
-void vTaskDelay(int ticks) { clock_us += (int64_t)ticks * 1000; if (clock_us >= end_us) longjmp(done, 1); }
+/* The wait between reads, its poll period: Link may arm in it, on its own task, and its arming reads the button then
+ * (link_pairing_set_arm_hook: button_read_now), while the button task sleeps on. */
+bool button_read_now(void);
+static int64_t read_at_us = -1;
+uint32_t ulTaskNotifyTake(int clear, int ticks) {
+    (void)clear;
+    int64_t to = clock_us + (int64_t)ticks * 1000;
+    if (armed_at_us > clock_us && armed_at_us <= to && read_at_us != armed_at_us) {
+        clock_us = read_at_us = armed_at_us;
+        (void)button_read_now();
+    }
+    clock_us = to;
+    if (clock_us >= end_us) longjmp(done, 1);
+    return 0;
+}
+void link_pairing_set_arm_hook(bool (*hook)(void)) { (void)hook; }
+void link_pairing_button_read(uint32_t seq) { (void)seq; }
 void stack_monitor_poll(stack_monitor_t *s) { (void)s; }
 #include "button.c"
 static int shorts, longs, claims;
@@ -1836,6 +2268,8 @@ static void on_other(void) { assert(0); }
 static bool on_claim(uint32_t up_seq) { claims++; claim_at_us = clock_us; claim_up_seq = up_seq; return claim; }
 static void on_long(void) { longs++; }
 int main(void) {
+    static int lock;
+    s_task = &lock; s_read_lock = &lock;   /* button_init's */
     s_short_press_cb = on_short; s_double_press_cb = on_other; s_long_press_cb = on_other;
     clock_us = 0; end_us = 3000 * 1000; armed_at_us = 300 * 1000;
     press_from_us[0] = 210 * 1000; press_to_us[0] = 520 * 1000;    /* across a prompt armed at 300 ms */
@@ -1851,6 +2285,13 @@ int main(void) {
     press_from_us[1] = 2210 * 1000; press_to_us[1] = 2420 * 1000;
     if (!setjmp(done)) button_task(NULL);
     assert(shorts == 2 && up_seqs[0] == 0 && up_seqs[1] == 1);
+    /* Armed with the button up, the press made at once, before the button task's next read: the arming's own read
+     * saw it up after the arming. */
+    shorts = 0; clock_us = 0; read_at_us = -1; armed_at_us = 1230 * 1000;
+    press_from_us[0] = 1235 * 1000; press_to_us[0] = 1420 * 1000;
+    press_from_us[1] = 2210 * 1000; press_to_us[1] = 2420 * 1000;
+    if (!setjmp(done)) button_task(NULL);
+    assert(shorts == 2 && up_seqs[0] == 1 && up_seqs[1] == 1);
     /* A gadget's setup prompt takes the press at its down edge (button_set_confirm): it confirms there, and
      * held on past 5 s it's still no long press (setup reset) and no tap. */
     s_short_press_cb = on_other; s_double_press_cb = on_other; s_long_press_cb = on_long;
@@ -1898,7 +2339,17 @@ static inline const char *esp_err_to_name(esp_err_t e) { (void)e; return "err"; 
 int gpio_get_level(int gpio);
 int64_t esp_timer_get_time(void);
 uint32_t link_pairing_confirm_seq(void);
-void vTaskDelay(int ticks);
+void link_pairing_button_read(uint32_t seq);
+uint32_t ulTaskNotifyTake(int clear, int ticks);
+typedef void *TaskHandle_t;
+typedef void *SemaphoreHandle_t;
+typedef int StaticSemaphore_t;
+#define pdTRUE 1
+#define portMAX_DELAY 0xffffffffu
+static inline SemaphoreHandle_t xSemaphoreCreateMutexStatic(StaticSemaphore_t *b) { return b; }
+static inline int xSemaphoreTake(SemaphoreHandle_t s, unsigned ticks) { (void)s; (void)ticks; return pdTRUE; }
+static inline void xSemaphoreGive(SemaphoreHandle_t s) { (void)s; }
+static inline void xTaskNotifyGive(TaskHandle_t t) { (void)t; }
 #define pdMS_TO_TICKS(ms) (ms)
 static inline int xTaskCreate(void (*fn)(void *), const char *name, int stack, void *arg, int prio, void *handle)
 {
@@ -1911,7 +2362,10 @@ static inline int xTaskCreate(void (*fn)(void *), const char *name, int stack, v
 /* muse_local_press.h: the update's confirm press (not under test here: no prompt shows). */
 #include <stdbool.h>
 static inline bool muse_local_press_prompting(void) { return false; }
-static inline bool muse_local_press_note(const char *what) { (void)what; return false; }
+static inline bool muse_local_press_note(const char *what, uint32_t up_seq) { (void)what; (void)up_seq; return false; }
+static inline bool muse_local_press_on_show(void) { return false; }
+static inline uint32_t muse_local_press_seq(void) { return 0; }
+static inline void muse_local_press_set_sampler(void (*sample_now)(void)) { (void)sample_now; }
 /* muse_bootguard.h: the way into SAFE stays closed here (no press counts as one). */
 #include <stdbool.h>
 static inline bool muse_bootguard_entry_open(void) { return false; }
@@ -1942,6 +2396,9 @@ class PairingFreshPress(unittest.TestCase):
         code += block(board, "static bool raw_pressed(", "\nvoid muse_gpio_buttons_wait(")
         code += block(source, "/* The board's keys, polled,", "\nstatic void input_task(")
         code += block(source, "/* Talk button: push-to-talk", "\n/* Keyboard menus")
+        code += block((MUSE / "muse_touch.c").read_text(), "static const muse_touch_sink_t *volatile s_sink;",
+                      "\nbool muse_touch_real(void)")
+        code += "static bool muse_touch_real(void) { (void)s_indev; (void)s_press_wireless; return s_real; }\n"
         code += "\n#if CONFIG_MUSE_BOARD_ESP_VOCAT_1_2\n" + VOCAT_CAPACITIVE_FAKES
         code += block(echoear, "static unsigned poll_buttons(", "/* Both variants")
         code += block(capabilities, "static const char *const s_capacitive_events[]", "void board_capabilities_init(")
@@ -1987,18 +2444,22 @@ class PairingFreshPress(unittest.TestCase):
         (out / "cover.c").write_text(cover)
         subprocess.run([*cls.cc, *flags, str(out / "cover.c"), "-o", str(out / "cover")], check=True)
         eink = (MUSE / "eink/muse_eink_ui.cpp").read_text()
-        (out / "epaper_link.c").write_text(cover[:cover.index(COVER_CASES)] + EPAPER_LINK)
+        (out / "epaper_link.c").write_text(
+            cover[:cover.index(COVER_CASES)] + block(source, "static atomic_uint s_touch_talk_events;", "\n/* The console's key=:")
+            + EPAPER_LINK)
         (out / "eink_face.inc").write_text(block(eink, "static const char *const MODE_NAMES", "/* ─── The face ─"))
         (out / "eink_touch.inc").write_text(block(eink, "struct TouchEvent {", "static void touch_task("))
         (out / "eink_loop.inc").write_text(block(eink, "static void ui_task(void *arg)", "/* The read layout's page"))
         (out / "epaper.cpp").write_text(EPAPER_HARNESS)
         cls.ui_start = block(eink, 'extern "C" esp_err_t muse_ui_start(void)', "\n}\n")
-        subprocess.run([*cls.cc, *flags, "-c", str(out / "epaper_link.c"), "-o", str(out / "epaper_link.o")], check=True)
+        subprocess.run([*cls.cc, *flags, "-Wno-unused-variable", "-c", str(out / "epaper_link.c"),
+                        "-o", str(out / "epaper_link.o")], check=True)
         cxx = shlex.split(os.environ.get("CXX", "c++"))
         subprocess.run([*cxx, "-std=c++20", *flags[1:], "-I", str(out), "-I", str(MUSE / "eink"),
                         str(out / "epaper.cpp"), str(out / "epaper_link.o"), "-o", str(out / "epaper")], check=True)
         (out / "inc").mkdir()
-        for name in ("driver/gpio.h", "freertos/FreeRTOS.h", "freertos/task.h", "esp_log.h", "esp_timer.h",
+        for name in ("driver/gpio.h", "freertos/FreeRTOS.h", "freertos/semphr.h", "freertos/task.h", "esp_log.h",
+                     "esp_timer.h",
                      "muse_bootguard.h", "muse_local_press.h", "sdkconfig.h"):   # sdkconfig: no BLE gadget here
             path = out / "inc" / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -2014,10 +2475,10 @@ class PairingFreshPress(unittest.TestCase):
         result = subprocess.run([str(self.out / exe), case], capture_output=True, text=True, timeout=timeout)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_a_press_debouncing_when_the_prompt_arms_confirms_nothing(self):
+    def test_a_press_counts_from_its_debounced_edge(self):
         self.run_case("debouncing")
 
-    def test_a_press_before_the_prompt_reported_after_a_stall_confirms_nothing(self):
+    def test_a_press_before_the_prompt_reported_after_a_stall(self):
         self.run_case("stalled")
 
     def test_a_note_held_through_the_prompt_then_a_press_confirms(self):
@@ -2026,7 +2487,7 @@ class PairingFreshPress(unittest.TestCase):
     def test_press_after_the_prompt_confirms(self):
         self.run_case("after")
 
-    def test_a_press_under_way_when_another_prompt_replaces_it_confirms_neither(self):
+    def test_a_press_under_way_when_another_prompt_replaces_it_confirms_only_the_new_one(self):
         self.run_case("replaced")
 
     def test_an_app_close_control_alone_keeps_pairing_by_press(self):
@@ -2053,11 +2514,36 @@ class PairingFreshPress(unittest.TestCase):
         self.run_case("asleep", "cover")
         self.run_case("taken_over", "cover")
 
+    def test_a_takeover_between_a_press_check_and_link_confirms_nothing(self):
+        self.run_case("racing", "cover")
+
+    def test_a_press_while_muse_is_off_its_prompt_confirms_nothing(self):
+        self.run_case("off_the_prompt", "cover")
+
+    def test_armed_with_the_key_up_one_press_confirms(self):
+        self.run_case("no_lockout")
+
+    def test_armed_while_the_input_task_is_busy_one_press_confirms(self):
+        self.run_case("busy")
+
+    def test_a_cached_lift_counts_only_from_the_poll_that_read_it(self):
+        self.run_case("cached_touch")
+
+    def test_a_bench_press_never_resets_a_held_fingers_order(self):
+        self.run_case("scripted_touch")
+
     def test_epaper_arms_the_prompt_once_its_frame_is_presented(self):
         # Before its first frame, or during the refresh that shows it, a tap confirms nothing; so does one while the
         # passkey has replaced it on the card. The e-paper UI registers as the screen that draws it.
         self.run_case("first_frame", "epaper")
         self.run_case("passkey", "epaper")
+        # A finger down as the prompt arms (the read then sees it), first read by touch_task after, confirms nothing;
+        # the next tap does.
+        self.run_case("pressed_before", "epaper")
+        # The panel read as the prompt arms: with no other read before the tap, one tap confirms.
+        self.run_case("no_read_till_the_tap", "epaper")
+        # A read under way as it arms: armed at touch_task's next read, and the first tap after confirms.
+        self.run_case("read_under_way", "epaper")
         # A board that settles its pixels over several presents arms it once they're drawn.
         self.run_case("settling", "epaper")
         self.run_case("settled", "epaper")

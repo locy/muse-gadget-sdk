@@ -42,7 +42,7 @@ class MuseEinkTest(unittest.TestCase):
 
         parts = {
             "eink_epoch.inc": section(ui, "void navigation_changed(", "void request_draw("),
-            "eink_touch.inc": section(ui, "struct TouchEvent {", "static void touch_task("),
+            "eink_touch.inc": section(ui, "struct TouchEvent {", "/* One read of the panel:"),
             "eink_face.inc": section(ui, "static void face_screen(", "static void draw_dots("),
             "eink_image.inc": section(ui, "static SemaphoreHandle_t s_image_mutex;", "/* ─── The loop"),
             "eink_pages.inc": section(ui, "static bool s_settings;", "void navigation_changed(")

@@ -157,9 +157,10 @@ static void touch_sample(bool down, int16_t nx, int16_t ny)
         /* As muse_ui.c's on_any_press. The pairing prompt draws no Confirm
          * control here: the whole screen is its Confirm, so on a touch board
          * one tap confirms it (a first setup or a re-setup), never as the
-         * talk key's press. The waking touch never does. */
+         * talk key's press. The waking touch never does, nor one last read
+         * up before the prompt armed (touch_task's reads, not this one). */
         if (!waking && muse_link_state() == MUSE_LINK_CONFIRM && muse_board->touch) {
-            (void)muse_link_confirm_key_press(muse_link_prompt_seq());
+            (void)muse_link_confirm_key_press(muse_input_touch_press_seq());
         }
         muse_state_poke();
         t.swallow = false;
@@ -191,6 +192,37 @@ static void touch_sample(bool down, int16_t nx, int16_t ny)
     t.was_down = down;
 }
 
+/* One read of the panel: touch_task's, and one as a prompt arms (arm_touch_read). One at a time (s_touch_lock). */
+static SemaphoreHandle_t s_touch_lock;
+
+static void touch_read_once(void)
+{
+    int16_t x = 0, y = 0;
+    uint32_t seq = muse_link_prompt_seq();   /* before the read: a touch-down after one with no finger began after it */
+    bool down = muse_board->touch_read(&x, &y);
+    muse_input_touch_sample(down, seq);
+    touch_sample(down, x, y);
+}
+
+/* As a prompt arms (muse_input_set_arm_touch_read: inside the arming, before it takes a press, on the arming task:
+ * ui_task for the setup prompt, the update ask's task for the update prompt): the panel read now, under the new
+ * showing, so no finger now counts as up for it and its first tap confirms however late touch_task reads next; a
+ * finger already down stays a touch from before. While the panel is paused, or a read under way holds it past a short
+ * wait (or before touch_task starts), a tap waits for touch_task's next read instead (the keys don't). False on a
+ * board with no touch panel. */
+static bool arm_touch_read(void)
+{
+    if (!muse_board->touch_read) {
+        return false;
+    }
+    if (!s_touch_task || s_paused || !s_touch_lock || xSemaphoreTake(s_touch_lock, pdMS_TO_TICKS(20)) != pdTRUE) {
+        return true;
+    }
+    touch_read_once();
+    xSemaphoreGive(s_touch_lock);
+    return true;
+}
+
 static void touch_task(void *arg)
 {
     (void)arg;
@@ -205,11 +237,9 @@ static void touch_task(void *arg)
             continue;
         }
         vTaskDelay(pdMS_TO_TICKS(TOUCH_POLL_MS));
-        int16_t x = 0, y = 0;
-        uint32_t seq = muse_link_prompt_seq();   /* before the read: a touch-down after one with no finger began after it */
-        bool down = muse_board->touch_read(&x, &y);
-        muse_input_touch_sample(down, seq);
-        touch_sample(down, x, y);
+        xSemaphoreTake(s_touch_lock, portMAX_DELAY);
+        touch_read_once();
+        xSemaphoreGive(s_touch_lock);
     }
 }
 
@@ -1002,8 +1032,9 @@ static void ui_task(void *arg)
         if (s_drawn.confirm && s_face.confirm) {
             if (presented) s_prompt_presents++;
             if (!s_board_rendering || !s_board_rendering->pending || !s_board_rendering->pending() ||
-                s_prompt_presents >= s_board_rendering->settle_presents)
-                muse_link_prompt_shown();
+                s_prompt_presents >= s_board_rendering->settle_presents) {
+                muse_link_prompt_shown();   /* the keys and the touch read as it arms (arm_touch_read) */
+            }
         } else {
             s_prompt_presents = 0;
         }
@@ -1079,8 +1110,10 @@ extern "C" esp_err_t muse_ui_start(void)
     s_art = (uint8_t *)heap_caps_malloc((size_t)(MUSE_PX_W * 5 + 7) / 8 * MUSE_PX_W * 5, MALLOC_CAP_SPIRAM);
     s_art_rows = (uint16_t *)heap_caps_malloc((size_t)MUSE_PX_W * 5 * ART_STRIP * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
     s_image_mutex = xSemaphoreCreateMutex();
+    s_touch_lock = xSemaphoreCreateMutex();
     s_touch_q = xQueueCreate(32, sizeof(TouchEvent));
-    if (!s_art || !s_art_rows || !s_image_mutex || !s_touch_q) return ESP_ERR_NO_MEM;
+    if (!s_art || !s_art_rows || !s_image_mutex || !s_touch_lock || !s_touch_q) return ESP_ERR_NO_MEM;
+    muse_input_set_arm_touch_read(arm_touch_read);
 
     s_board_rendering = board_rendering();
     if (s_board_rendering && s_board_rendering->begin) s_board_rendering->begin(&s_display);
