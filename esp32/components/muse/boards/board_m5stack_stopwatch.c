@@ -85,6 +85,7 @@
 #endif
 #include "muse_audio_dma.h"
 #include "muse_board.h"
+#include "muse_press_order.h"
 #if CONFIG_CAPABILITIES_REGISTRY
 #include "capabilities_registry.h"
 #endif
@@ -545,6 +546,10 @@ static esp_err_t add_device(uint8_t addr, uint32_t hz, i2c_master_dev_handle_t *
     return i2c_master_bus_add_device(s_i2c, &cfg, dev);
 }
 
+/* The no-auto-sleep write failed: tp_read tries it again after its next read that works (LVGL's task; tp_reset runs
+ * before LVGL starts or while it's held). */
+static bool s_tp_awake_due;
+
 /* Reset pulse on the touch controller, then keep it answering while idle. */
 static void tp_reset(void)
 {
@@ -552,8 +557,9 @@ static void tp_reset(void)
     vTaskDelay(pdMS_TO_TICKS(10));
     ioe_set(IOE_TP_RST, true);
     vTaskDelay(pdMS_TO_TICKS(50));
-    if (reg_write(s_tp, TP_REG_NO_AUTO_SLEEP, (uint8_t[]){ 0x01 }, 1) != ESP_OK) {
-        ESP_LOGW(TAG, "touch not answering");
+    s_tp_awake_due = reg_write(s_tp, TP_REG_NO_AUTO_SLEEP, (uint8_t[]){ 0x01 }, 1) != ESP_OK;
+    if (s_tp_awake_due) {
+        ESP_LOGW(TAG, "touch not answering: keeping it awake after its next read");
     }
 }
 
@@ -902,7 +908,14 @@ static void tp_read(lv_indev_t *indev, lv_indev_data_t *data)
 {
     (void)indev;
     uint8_t b[5];
-    if (reg_read(s_tp, TP_REG_POINTS, b, sizeof(b)) != ESP_OK || (b[0] & 0x0F) == 0) {
+    bool read = reg_read(s_tp, TP_REG_POINTS, b, sizeof(b)) == ESP_OK;
+    if (read && s_tp_awake_due) {
+        s_tp_awake_due = reg_write(s_tp, TP_REG_NO_AUTO_SLEEP, (uint8_t[]){ 0x01 }, 1) != ESP_OK;
+    }
+    if (!read || (b[0] & 0x0F) == 0) {
+        if (!read) {
+            muse_input_touch_unread();   /* not read: neither a lift nor a touch for pairing's order */
+        }
         data->state = LV_INDEV_STATE_RELEASED;
         return;
     }

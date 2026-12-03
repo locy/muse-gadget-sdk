@@ -46,6 +46,7 @@
 
 #include "muse_audio.h"
 #include "muse_board.h"
+#include "muse_press_order.h"
 #include "muse_mem.h"
 #include "xiao_147_touch.h"
 
@@ -129,9 +130,12 @@ static void touch_read(lv_indev_t *indev, lv_indev_data_t *data)
     uint16_t x, y;
     /* Match the vendor's STOP between selecting the register and reading it.
      * Poll even when INT is high, so a missed edge cannot leave touch stuck. */
-    bool pressed = i2c_master_transmit(s_touch, &reg, 1, 20) == ESP_OK &&
-                   i2c_master_receive(s_touch, report, sizeof(report), 20) == ESP_OK &&
-                   xiao_147_touch_decode(report, sizeof(report), &x, &y);
+    bool read = i2c_master_transmit(s_touch, &reg, 1, 20) == ESP_OK &&
+                i2c_master_receive(s_touch, report, sizeof(report), 20) == ESP_OK;
+    if (!read) {
+        muse_input_touch_unread();   /* not read: neither a lift nor a touch for pairing's order */
+    }
+    bool pressed = read && xiao_147_touch_decode(report, sizeof(report), &x, &y);
     if (pressed) {
         s_touch_point.x = x;
         s_touch_point.y = y;

@@ -82,6 +82,7 @@
 #include "muse_board.h"
 #include "muse_mem.h"
 #include "muse_passcode.h"
+#include "muse_press_order.h"
 #include "muse_restart.h"
 #include "muse_settings.h"
 #include "muse_state.h"
@@ -589,10 +590,9 @@ static void touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
         TOUCH_CMD_CLEAR,
     };
     uint8_t buf[7] = { 0 };
-    if (i2c_master_transmit_receive(s_touch_dev, reg_read, sizeof(reg_read), buf, sizeof(buf), 20) != ESP_OK) {
-        return;
-    }
-    if (buf[6] != TOUCH_CMD_CLEAR) {
+    if (i2c_master_transmit_receive(s_touch_dev, reg_read, sizeof(reg_read), buf, sizeof(buf), 20) != ESP_OK ||
+        buf[6] != TOUCH_CMD_CLEAR) {
+        muse_input_touch_unread();   /* no report read: neither a lift nor a touch for pairing's order */
         return;
     }
     (void)i2c_master_transmit(s_touch_dev, reg_clear, sizeof(reg_clear), 20);
@@ -927,8 +927,7 @@ static unsigned poll_buttons(void)
         }
     }
     /* The crown's work waits while a key is down or just changed, so a press
-     * is debounced and reported on schedule: pairing binds it to the prompt
-     * showing when it's reported (muse_link.c). */
+     * is debounced and reported on schedule. */
     if (!ev && gpio_get_level(TALK_GPIO) != 0 && gpio_get_level(AUX_GPIO) != 0 &&
         gpio_get_level(RETURN_GPIO) != 0) {
         crown_apply();

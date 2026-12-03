@@ -71,6 +71,10 @@ static int i2c_master_transmit(void *dev, const uint8_t *data, size_t len, int t
     return ESP_OK;
 }
 static void muse_input_request_power_off(void) { ++shutdowns; }
+/* The pairing prompt's showings (muse_link.c's), and where this poll's press was last seen up (muse_input.c's). */
+static uint32_t prompt_seq, seen_up = UINT32_MAX;
+static uint32_t muse_link_prompt_seq(void) { return prompt_seq; }
+static void muse_input_press_seen_up(uint32_t seq) { seen_up = seq; }
 #define BSP_LCD_H_RES 320
 #define BSP_LCD_V_RES 240
 #define LV_INDEV_STATE_RELEASED 0
@@ -139,6 +143,37 @@ static void screen_and_strip(void) {
     touch_read(&indev, &out);
     assert(out.state == LV_INDEV_STATE_RELEASED && out.point.x == 100);
 }
+/* Where each press was last seen up: BtnB at its last read out of the zone; a PEK click, reported only at its
+ * release, after the key's last event ended (that event latched after the read before its report), and with no
+ * event since boot, at no showing a prompt has. */
+static void last_seen_up(void) {
+    prompt_seq = 3;
+    assert(poll_buttons() == 0);                         /* BtnB out of the zone under showing 3 */
+    prompt_seq = 4;                                      /* the prompt shows */
+    zone = 1;
+    assert(poll_buttons() == MUSE_BTN_TALK_PRESS && seen_up == 3);
+    zone = 0;
+    assert(poll_buttons() == MUSE_BTN_TALK_RELEASE);     /* out again under 4 */
+    zone = 1;
+    assert(poll_buttons() == MUSE_BTN_TALK_PRESS && seen_up == 4);
+    zone = 0; poll_buttons();
+    latched = 2;                                         /* the first click since boot: no showing counts */
+    seen_up = UINT32_MAX;
+    assert(poll_buttons() == (MUSE_BTN_AUX_PRESS | MUSE_BTN_AUX_RELEASE) && seen_up == 0);
+    prompt_seq = 5;
+    assert(poll_buttons() == 0);
+    latched = 2;                                         /* began after the last click: the read before its report */
+    assert(poll_buttons() == (MUSE_BTN_AUX_PRESS | MUSE_BTN_AUX_RELEASE) && seen_up == 4);
+    prompt_seq = 6;
+    latched = 1;                                         /* a long press is an event too */
+    assert(poll_buttons() == 0 && shutdowns == 1);
+    prompt_seq = 7;
+    read_error = -1;
+    assert(poll_buttons() == 0);                         /* a failed read is no read */
+    read_error = 0;
+    latched = 2;
+    assert(poll_buttons() == (MUSE_BTN_AUX_PRESS | MUSE_BTN_AUX_RELEASE) && seen_up == 5);
+}
 int main(int argc, char **argv) {
     assert(argc == 2);
     switch (atoi(argv[1])) {
@@ -146,6 +181,7 @@ int main(int argc, char **argv) {
     case 1: touch_edges(); break;
     case 2: pmu_errors(); break;
     case 3: screen_and_strip(); break;
+    case 4: last_seen_up(); break;
     default: return 2;
     }
     return 0;
@@ -173,3 +209,6 @@ int main(int argc, char **argv) {
 
     def test_touch_strip_is_excluded_from_lvgl(self):
         subprocess.run([str(self.binary), "3"], check=True)
+
+    def test_each_press_reports_where_it_was_last_seen_up(self):
+        subprocess.run([str(self.binary), "4"], check=True)

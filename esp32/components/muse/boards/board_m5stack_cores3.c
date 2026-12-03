@@ -122,7 +122,7 @@ static void set_mic_gain(esp_codec_dev_handle_t mic, int db)
 static unsigned poll_buttons(void)
 {
     static unsigned tick;
-    if (!s_pmu || tick++ % PMU_KEY_EVERY) {
+    if (!s_pmu || !muse_pmu_key_due(&tick, PMU_KEY_EVERY)) {
         return 0;
     }
     unsigned key = muse_pmu_poll_key();

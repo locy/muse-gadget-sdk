@@ -328,7 +328,7 @@ static unsigned poll_buttons(void)
 {
     static unsigned tick;
     unsigned ev = muse_gpio_button_poll(&s_boot);   /* BOOT talks, PWR is aux */
-    if (tick++ % PMU_KEY_EVERY == 0) {
+    if (muse_pmu_key_due(&tick, PMU_KEY_EVERY)) {
         unsigned key = muse_pmu_poll_key();
         ev |= (key & MUSE_PMU_KEY_PRESS ? MUSE_BTN_AUX_PRESS : 0) |
               (key & MUSE_PMU_KEY_RELEASE ? MUSE_BTN_AUX_RELEASE : 0);

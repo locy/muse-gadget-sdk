@@ -24,6 +24,7 @@ button's short press still reports when the button was last seen up (Home
 Link's own check, link_pairing.c).
 """
 import os
+import re
 from pathlib import Path
 import shlex
 import shutil
@@ -1020,6 +1021,176 @@ static void bench(void) {
     assert(muse_link_bench_confirm() && confirms == 1);
 }
 
+
+/* The Seeed Wio Tracker L2's WAKE key (a PCA9555 input, its own debouncer; the second key, which confirms a setup):
+ * armed with it up, one press confirms; held from before the prompt, it confirms nothing until let go and pressed
+ * again; pressed while the expander's reads fail (no up evidence), it confirms nothing, and once reads work with it
+ * up, one press does. */
+static void aux_poll_once(void) {
+    uint32_t up;
+    unsigned ev = poll_keys(&up);
+    s_up_seq = s_key_up_seq = up;
+    if (ev & MUSE_BTN_AUX_PRESS) (void)muse_link_confirm_key_press(s_key_up_seq);
+}
+static void aux_run(int64_t from, int64_t to) {
+    for (int64_t ms = from; ms < to; ms += 10) {
+        clock_us = ms * 1000;
+        if (atomic_exchange(&s_arm_poll, false)) aux_poll_once();
+        aux_poll_once();
+    }
+}
+static void wio_reset(void) {
+    reset();
+    board.poll_buttons = wio_poll;
+    memset(&s_talk, 0, sizeof(s_talk));
+    s_aux_down = wio_fail = false; wio_inputs = 0xff;
+    aux_run(0, 50);
+}
+static void wio_wake_key(void) {
+    wio_reset();
+    prompt(1000);
+    wio_inputs = 0xfe; aux_run(1000, 1100);   /* pressed after the prompt */
+    assert(confirms == 1 && !pending);
+
+    wio_reset();
+    wio_inputs = 0xfe; aux_run(50, 1000);     /* held from before */
+    prompt(1000);
+    aux_run(1000, 1100);
+    assert(!confirms && pending);
+    wio_inputs = 0xff; aux_run(1100, 1200);
+    wio_inputs = 0xfe; aux_run(1200, 1300);
+    assert(confirms == 1 && !pending);
+
+    wio_reset();
+    wio_fail = true;
+    prompt(1000);
+    wio_inputs = 0xfe; aux_run(1000, 1100);   /* pressed while no read works */
+    wio_fail = false; aux_run(1100, 1200);    /* read down: no up seen under the prompt */
+    assert(!confirms && pending);
+    wio_inputs = 0xff; aux_run(1200, 1300);
+    wio_inputs = 0xfe; aux_run(1300, 1400);
+    assert(confirms == 1 && !pending);
+
+    wio_reset();
+    wio_fail = true;
+    prompt(1000);
+    aux_run(1000, 1100);
+    wio_fail = false; aux_run(1100, 1200);    /* reads work again, the key up */
+    wio_inputs = 0xfe; aux_run(1200, 1300);
+    assert(confirms == 1 && !pending);
+}
+
+/* The OpenGND S1's CST226SE touch, through muse_touch.c's read: a read that fails, or a frame without its sync byte,
+ * is no lift. A finger down from before the prompt, its reads failing as it arms, confirms nothing once read down,
+ * and after a real lift one tap confirms; with the panel answering, the first tap after the prompt confirms. */
+static void gnd_lvgl(void) {
+    static lv_indev_t indev;
+    lv_indev_data_t d = { .state = LV_INDEV_STATE_RELEASED };
+    clock_us += 30000;
+    read_cb(&indev, &d);
+}
+static bool gnd_arm_read(void) { gnd_lvgl(); return true; }
+static bool screen_confirm(void) { return muse_link_confirm_key_press(muse_input_touch_press_seq()); }
+static void gnd_reset(void) {
+    reset();
+    board.touch = true;
+    s_board_read = touch_read_cb;
+    muse_input_set_arm_touch_read(gnd_arm_read);
+    gnd_finger = false; gnd_frame = GND_FRAME_OK;
+    gnd_lvgl();
+}
+static void opengnd_touch(void) {
+    for (int frame = GND_FRAME_FAIL; frame <= GND_FRAME_UNSYNCED; frame++) {
+        gnd_reset();
+        gnd_finger = true; gnd_lvgl();            /* down before the prompt */
+        gnd_frame = frame;
+        prompt(1000);                             /* the arming's read gets no report */
+        assert(!muse_input_touch_now());
+        gnd_lvgl();
+        gnd_frame = GND_FRAME_OK; gnd_lvgl();     /* read down: from before */
+        assert(screen_confirm() && !confirms && pending);
+        gnd_finger = false; gnd_lvgl();
+        gnd_finger = true; gnd_lvgl();
+        assert(screen_confirm() && confirms == 1);
+    }
+    gnd_reset();
+    prompt(1000);
+    assert(muse_input_touch_now() == muse_link_prompt_seq());
+    gnd_finger = true; gnd_lvgl();
+    assert(screen_confirm() && confirms == 1);
+    muse_input_set_arm_touch_read(NULL);
+}
+
+#if CONFIG_MUSE_BOARD_ESP_VOCAT_1_2
+/* The ESP-VoCat's CST816S touch, read after its interrupt (board_echoear.c through muse_touch.c's read). Lifted at
+ * start (display_start's read) with no interrupt since, the prompt's arming read needs no bus read and the first tap
+ * confirms; a finger down from before confirms nothing until lifted; an interrupt whose reads fail is no lift, so the
+ * finger it marked confirms nothing once read; reads given up claim no lift, and the next showing's arming reads once
+ * (once only, if that fails too) so a tap then confirms. */
+static void vocat_lvgl(void) {
+    static lv_indev_t indev;
+    lv_indev_data_t d = { .state = LV_INDEV_STATE_RELEASED };
+    clock_us += 30000;
+    read_cb(&indev, &d);
+}
+static bool vocat_arm_read(void) { vocat_lvgl(); return true; }
+static void vocat_tap(void) { s_touch_irq = true; vt_finger = true; vocat_lvgl(); }
+static void vocat_reset(void) {
+    reset();
+    board.touch = true; board.pairing_on_screen = board.app_touch_exit = true;
+    s_board_read = vocat_touch_read;
+    muse_input_set_arm_touch_read(vocat_arm_read);
+    vt_finger = vt_fail = false; s_touch_irq = false;
+    s_touch_lifted = touch_reads_lifted();
+    assert(s_touch_lifted);
+    vocat_lvgl();
+}
+static void vocat_touch(void) {
+    vocat_reset();
+    int reads = vt_reads;
+    prompt(1000);
+    assert(muse_input_touch_now() == muse_link_prompt_seq() && vt_reads == reads);
+    vocat_tap();
+    assert(screen_confirm() && confirms == 1);
+
+    vocat_reset();
+    vocat_tap();                                   /* down before the prompt */
+    prompt(1000);
+    assert(screen_confirm() && !confirms && pending);
+    vt_finger = false; vocat_lvgl();
+    vocat_tap();
+    assert(screen_confirm() && confirms == 1);
+
+    vocat_reset();
+    vt_fail = true; vocat_tap();                   /* the finger's interrupt, its read failing */
+    prompt(1000);                                  /* the arming's read fails too */
+    assert(!muse_input_touch_now());
+    vt_fail = false; vocat_lvgl();                 /* read down: from before */
+    assert(screen_confirm() && !confirms && pending);
+    vt_finger = false; vocat_lvgl();
+    vocat_tap();
+    assert(screen_confirm() && confirms == 1);
+
+    vocat_reset();
+    vt_fail = true; vocat_tap();
+    for (int i = 0; i < 6; i++) vocat_lvgl();      /* reads given up */
+    vt_finger = false;
+    reads = vt_reads;
+    vocat_lvgl();
+    assert(vt_reads == reads);                     /* no interrupt: nothing read */
+    prompt(1000);                                  /* its arming reads once: it fails */
+    assert(vt_reads == reads + 1 && !muse_input_touch_now());
+    vocat_lvgl();
+    assert(vt_reads == reads + 1 && !muse_input_touch_now());
+    vt_fail = false;
+    link_ends(); prompt(2000);                     /* the next showing reads once: no finger */
+    assert(vt_reads == reads + 2 && muse_input_touch_now() == muse_link_prompt_seq());
+    vocat_tap();
+    assert(screen_confirm() && confirms == 1);
+    muse_input_set_arm_touch_read(NULL);
+}
+#endif
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     if (!strcmp(argv[1], "debouncing")) debouncing_when_the_prompt_arms();
@@ -1061,10 +1232,70 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "vocat_cap_guards")) vocat_cap_guards();
     else if (!strcmp(argv[1], "vocat_cap_drag")) vocat_cap_drag();
     else if (!strcmp(argv[1], "vocat_cap_fast")) vocat_cap_fast();
+    else if (!strcmp(argv[1], "vocat_touch")) vocat_touch();
 #endif
+    else if (!strcmp(argv[1], "wio_wake")) wio_wake_key();
+    else if (!strcmp(argv[1], "opengnd_touch")) opengnd_touch();
     else return 2;
     return 0;
 }
+'''
+
+NEW_BOARD_FAKES = r'''
+/* The Wio Tracker L2's PCA9555 and the OpenGND S1's CST226SE on one fake I2C bus. */
+#include <stddef.h>
+#ifndef ESP_OK
+#define ESP_OK 0
+#endif
+#define MUSE_BTN_AUX_PRESS (1u << 2)
+#define MUSE_BTN_AUX_RELEASE (1u << 3)
+#define BIT(n) (1u << (n))
+#define WAKE_KEY BIT(0)
+typedef int i2c_master_dev_handle_t;
+static muse_gpio_button_t s_talk;
+static bool s_aux_down;
+static const i2c_master_dev_handle_t s_expander = 1, s_touch_dev = 2;
+static uint8_t wio_inputs = 0xff;
+static bool wio_fail, gnd_finger;
+enum { GND_FRAME_OK, GND_FRAME_FAIL, GND_FRAME_UNSYNCED };
+static int gnd_frame;
+static int i2c_master_transmit_receive(i2c_master_dev_handle_t dev, const uint8_t *w, size_t wn, uint8_t *r, size_t rn,
+                                       int ms) {
+    (void)w; (void)wn; (void)ms;
+    if (dev == s_expander) {
+        if (wio_fail) return -1;
+        r[0] = wio_inputs;
+        return ESP_OK;
+    }
+    if (gnd_frame == GND_FRAME_FAIL) return -1;
+    memset(r, 0, rn);
+    r[0] = gnd_finger ? 0x06 : 0xAB;   /* a finger's report, or the cleared header */
+    r[1] = 10; r[2] = 10; r[5] = gnd_finger ? 1 : 0;
+    r[6] = gnd_frame == GND_FRAME_UNSYNCED ? 0 : 0xAB;
+    return ESP_OK;
+}
+static int i2c_master_transmit(i2c_master_dev_handle_t dev, const uint8_t *w, size_t wn, int ms) {
+    (void)dev; (void)w; (void)wn; (void)ms;
+    return ESP_OK;
+}
+'''
+
+VOCAT_TOUCH_FAKES = r'''
+#define LCD_RES 360
+typedef struct { uint16_t x, y; } esp_lcd_touch_point_data_t;
+static int s_touch;
+static atomic_bool s_touch_irq;
+static bool s_touch_lifted, vt_finger, vt_fail;
+static int vt_reads;
+static int esp_lcd_touch_read_data(int touch) { (void)touch; vt_reads++; return vt_fail ? -1 : ESP_OK; }
+static int esp_lcd_touch_get_data(int touch, esp_lcd_touch_point_data_t *point, uint8_t *count, int max) {
+    (void)touch; (void)max;
+    *count = vt_finger ? 1 : 0;
+    *point = (esp_lcd_touch_point_data_t){ 100, 170 };
+    return ESP_OK;
+}
+static lv_indev_t *lv_indev_active(void) { return NULL; }
+static void lv_indev_wait_release(lv_indev_t *indev) { (void)indev; }
 '''
 
 VOCAT_CAPACITIVE_FAKES = r'''
@@ -1604,6 +1835,17 @@ class PairingFreshPress(unittest.TestCase):
         code += "#define CONFIG_MUSE_GADGET_BLE_LIVE_CALL 1\n"
         code += (MUSE / "boards/two_pad_gestures.c").read_text().replace('#include "two_pad_gestures.h"', '#include "boards/two_pad_gestures.h"')
         code += block(source, "/* Capacitive gesture routing.", "\n#endif\n\n/* Talk button: push-to-talk") + "\n#endif\n"
+        code += NEW_BOARD_FAKES
+        wio = (MUSE / "boards/board_seeed_wio_tracker_l2.c").read_text()
+        code += block(wio, "static unsigned poll_buttons(void)", "\nstatic const muse_board_t s_board").replace(
+            "static unsigned poll_buttons(void)", "static unsigned wio_poll(void)", 1)
+        gnd = (MUSE / "boards/board_opengnd_sku01.c").read_text()
+        code += "\n".join(re.findall(r"^#define (?:TOUCH_REG_DATA|TOUCH_CMD_CLEAR|LCD_H_RES|LCD_V_RES)\b.*", gnd, re.M))
+        code += "\n" + block(gnd, "static void touch_read_cb(", "\nstatic lv_display_t *display_start(")
+        code += "\n#if CONFIG_MUSE_BOARD_ESP_VOCAT_1_2\n" + VOCAT_TOUCH_FAKES
+        code += block(echoear, "/* A read that works with no finger", "#else\n#define TOUCH_REG_NO_AUTO_SLEEP")
+        code += block(echoear, "static void touch_read(lv_indev_t", "static unsigned poll_buttons(").replace(
+            "static void touch_read(", "static void vocat_touch_read(", 1) + "\n#endif\n"
         code += MUSE_CASES
         (out / "muse.c").write_text(code)
         flags = ["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-g", "-I", str(MUSE),
@@ -1773,6 +2015,15 @@ class PairingFreshPress(unittest.TestCase):
 
     def test_flick_crosses_below_press_threshold_once_and_rejects_gaps(self):
         self.run_case("vocat_cap_fast", "vocat")
+
+    def test_vocat_touch_counts_only_from_a_lift_read_or_no_touch_since(self):
+        self.run_case("vocat_touch", "vocat")
+
+    def test_wio_tracker_wake_key_counts_from_its_last_debounced_up_read(self):
+        self.run_case("wio_wake")
+
+    def test_opengnd_touch_report_not_read_is_no_lift(self):
+        self.run_case("opengnd_touch")
 
     def test_the_bench_confirms_in_a_release_build_too(self):
         self.run_case("bench", "muse_rel")

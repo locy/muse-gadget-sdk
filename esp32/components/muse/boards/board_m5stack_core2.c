@@ -423,17 +423,34 @@ static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t 
 
 /* BtnB reports real held edges. The AXP192 reports completed short/long
  * presses instead: a short press is an aux click, and a long press requests
- * shutdown directly, before the PMU's ~4 s hardware cut. */
+ * shutdown directly, before the PMU's ~4 s hardware cut.
+ *
+ * Where each press was last seen up (muse_input_press_seen_up), as the
+ * pairing prompt's showing read before a read: BtnB at its last read out of
+ * the zone. A click is reported only at its release, and PEK has no level to
+ * read, so the press behind it may be seconds old: it began after the key's
+ * last event (a click or a long press) ended, and that event latched after
+ * the read before its report. So the first PEK click after a prompt is on
+ * show never confirms it (its press may have begun before), and the next one
+ * does: from a dark screen that's three clicks (the one that wakes it, one
+ * that confirms nothing, the confirm). With no key event since boot, no
+ * showing counts for a click. */
 static unsigned poll_buttons(void)
 {
+    static uint32_t btnb_up_seq, pek_read_seq, click_up_seq;
+    uint32_t seq = muse_link_prompt_seq();
     unsigned out = 0;
     int zone = tp_zone();
     if (zone >= 0) {
         bool pressed = zone == 1;
         if (pressed && !s_talk_pressed) {
             out |= MUSE_BTN_TALK_PRESS;
+            muse_input_press_seen_up(btnb_up_seq);
         } else if (!pressed && s_talk_pressed) {
             out |= MUSE_BTN_TALK_RELEASE;
+        }
+        if (!pressed) {
+            btnb_up_seq = seq;
         }
         s_talk_pressed = pressed;
     }
@@ -443,7 +460,12 @@ static unsigned poll_buttons(void)
             muse_input_request_power_off();
         } else if (pek & 0x02) {
             out |= MUSE_BTN_AUX_PRESS | MUSE_BTN_AUX_RELEASE;
+            muse_input_press_seen_up(click_up_seq);
         }
+        if (pek) {
+            click_up_seq = pek_read_seq;   /* the next press begins after this event, which latched after that read */
+        }
+        pek_read_seq = seq;
     }
     return out;
 }

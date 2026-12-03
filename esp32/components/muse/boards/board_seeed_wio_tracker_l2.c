@@ -31,6 +31,7 @@
 #include "muse_audio.h"
 #include "muse_board.h"
 #include "muse_mem.h"
+#include "muse_press_order.h"
 
 static const char *TAG = "wio_l2";
 #define LCD_W 320
@@ -291,11 +292,13 @@ static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t 
 static unsigned poll_buttons(void)
 {
     static unsigned stable;
+    static uint32_t up_seq;   /* the pairing prompt's showing read before WAKE's last read up, debounced up too */
     unsigned edges = muse_gpio_button_poll(&s_talk);
+    uint32_t seq = muse_link_prompt_seq();   /* before the read */
     uint8_t reg = 0, inputs;
     if (i2c_master_transmit_receive(s_expander, &reg, 1, &inputs, 1, 20) != ESP_OK) {
         stable = 0;
-        return edges;
+        return edges;   /* not read: neither up nor down */
     }
     bool down = !(inputs & WAKE_KEY);
     if (down == s_aux_down) {
@@ -303,7 +306,16 @@ static unsigned poll_buttons(void)
     } else if (++stable >= 2) {
         s_aux_down = down;
         stable = 0;
+        if (down) {
+            muse_input_press_seen_up(up_seq);   /* a confirm key: it begins at its debounced edge */
+        }
         edges |= down ? MUSE_BTN_AUX_PRESS : MUSE_BTN_AUX_RELEASE;
+    }
+    if (!s_aux_down && !down) {
+        up_seq = seq;
+    }
+    if (down != s_aux_down) {
+        muse_input_key_unsettled();
     }
     return edges;
 }

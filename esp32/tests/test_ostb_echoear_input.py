@@ -182,6 +182,10 @@ static bool fail, touching = true;
 static int64_t clock_us;
 static uint16_t x_sample = 100;
 static int64_t esp_timer_get_time(void) { return clock_us; }
+/* Pairing's order (test_pairing_fresh_press covers it): no prompt showing here. */
+static bool s_touch_lifted;
+static uint32_t muse_link_prompt_seq(void) { return 0; }
+static void muse_input_touch_unread(void) {}
 static lv_indev_t *lv_indev_active(void) { return active; }
 static void lv_indev_wait_release(lv_indev_t *indev) { assert(indev == active); cancellations++; }
 static int esp_lcd_touch_read_data(int touch) { (void)touch; reads++; return fail ? -1 : ESP_OK; }

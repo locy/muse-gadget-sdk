@@ -85,6 +85,9 @@ class MusePmu(unittest.TestCase):
     def test_16s_shutdown_errors(self):
         self.run_case(5)
 
+    def test_a_latched_press_was_seen_up_at_the_read_before(self):
+        self.run_case(6)
+
 
 # Fakes for the boards' poll_buttons(): GPIO buttons and the PMU's latched key
 # edges, one queued per poll, and every muse_pmu_set_key_shutdown() call.
@@ -100,6 +103,13 @@ typedef struct { unsigned next; } muse_gpio_button_t;
 FAKE unsigned muse_gpio_button_poll(muse_gpio_button_t *b) { unsigned e = b->next; b->next = 0; return e; }
 static unsigned s_pmu_key;
 FAKE unsigned muse_pmu_poll_key(void) { unsigned e = s_pmu_key; s_pmu_key = 0; return e; }
+/* A new prompt showing: the next poll reads the key, whatever the count (muse_pmu.c). */
+static bool new_showing;
+FAKE bool muse_pmu_key_due(unsigned *tick, unsigned every) {
+    bool due = (*tick)++ % every == 0 || new_showing;
+    new_showing = false;
+    return due;
+}
 static int calls;
 static bool shutdown_on = true;
 static esp_err_t set_err;
@@ -194,10 +204,15 @@ int main(void) {
 }
 ''')
 
-    def test_m5stack_cores3_pwr(self):
-        source = self.board("board_m5stack_cores3.c")
+    def test_m5stack_cores3_and_stackchan_pwr(self):
+        for name in ("board_m5stack_cores3.c", "board_m5stack_stackchan.c"):
+            with self.subTest(name):
+                self.check_m5stack_pwr(name)
+
+    def check_m5stack_pwr(self, name):
+        source = self.board(name)
         (poll,) = functions(source, "poll_buttons")
-        self.build_and_run("cores3", defines(source, r"PMU_KEY_EVERY") + r'''
+        self.build_and_run(name[:-2], defines(source, r"PMU_KEY_EVERY") + r'''
 static bool s_pmu = true;
 ''' + poll + r'''
 /* The PMU is read every PMU_KEY_EVERY polls. */
@@ -229,6 +244,12 @@ int main(void) {
     /* The PMU not answering doesn't stop the talk. */
     set_err = ESP_FAIL;
     assert(poll_pmu(MUSE_PMU_KEY_PRESS) == MUSE_BTN_TALK_PRESS && calls == 5);
+    poll_pmu(MUSE_PMU_KEY_RELEASE);
+    /* A prompt shows between reads: its first poll (its arming's) reads the key. */
+    poll_buttons();
+    s_pmu_key = MUSE_PMU_KEY_PRESS;
+    new_showing = true;
+    assert(poll_buttons() == MUSE_BTN_TALK_PRESS);
     return 0;
 }
 ''')

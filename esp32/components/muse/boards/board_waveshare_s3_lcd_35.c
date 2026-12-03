@@ -44,6 +44,7 @@
 
 #include "muse_audio.h"
 #include "muse_board.h"
+#include "muse_press_order.h"
 #include "muse_mem.h"
 #include "muse_pmu.h"
 
@@ -192,11 +193,16 @@ static void touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
     (void)indev;
     uint8_t count = 0;
     data->state = LV_INDEV_STATE_RELEASED;
-    if (touch_read_regs(TOUCH_REG_TD_STATUS, &count, 1) != ESP_OK || (count & 0x0F) == 0) {
+    if (touch_read_regs(TOUCH_REG_TD_STATUS, &count, 1) != ESP_OK) {
+        muse_input_touch_unread();   /* not read: neither a lift nor a touch for pairing's order */
+        return;
+    }
+    if ((count & 0x0F) == 0) {
         return;
     }
     uint8_t p[4];
     if (touch_read_regs(TOUCH_REG_P1, p, sizeof(p)) != ESP_OK) {
+        muse_input_touch_unread();
         return;
     }
     int rx = ((p[0] & 0x0F) << 8) | p[1];

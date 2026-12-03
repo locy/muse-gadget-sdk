@@ -225,7 +225,7 @@ static unsigned poll_buttons(void)
     if (key & MUSE_BTN_TALK_RELEASE)
         key_held = false;
     /* PWR only reaches the PMU, as on the 1.75. */
-    if (tick++ % PMU_KEY_EVERY == 0) {
+    if (muse_pmu_key_due(&tick, PMU_KEY_EVERY)) {
         unsigned pmu = muse_pmu_poll_key();
         /* Both edges in one read means the whole press went by unpolled, while
          * wait_buttons slept on KEY3 and BOOT: drop it rather than send a

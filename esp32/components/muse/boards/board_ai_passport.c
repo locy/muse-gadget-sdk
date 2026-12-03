@@ -49,6 +49,7 @@
 #include "muse_board.h"
 #include "muse_mem.h"
 #include "muse_lvgl_hold.h"
+#include "muse_press_order.h"
 
 static const char *TAG = "board";
 
@@ -140,14 +141,18 @@ static int button_mv(void)
     return raw * 3300 / 4095;      /* uncalibrated: the windows are wide enough */
 }
 
-static btn_key_t read_key(void)
+static btn_key_t key_at(int mv)
 {
-    int mv = button_mv();
     return mv < 0 ? KEY_NONE
          : mv < BTN_UP_MAX_MV ? KEY_UP
          : mv < BTN_DOWN_MAX_MV ? KEY_DOWN
          : mv < BTN_OK_MAX_MV ? KEY_OK
          : KEY_NONE;
+}
+
+static btn_key_t read_key(void)
+{
+    return key_at(button_mv());
 }
 
 static esp_err_t init(void)
@@ -426,19 +431,34 @@ static unsigned key_edges(btn_key_t key, bool press)
     }
 }
 
-/* Only one button reads at a time; a change counts once it holds BTN_STABLE polls. */
+/* Only one button reads at a time; a change counts once it holds BTN_STABLE polls. A press reports where its key was
+ * last seen up (muse_press_order.h): the pairing prompt's showing read before its last reading that found another key
+ * or none, with another key or none debounced, so it begins at its debounced edge. */
 static unsigned poll_buttons(void)
 {
-    btn_key_t now = read_key();
+    static uint32_t up_seq[KEY_OK + 1];
+    uint32_t seq = muse_link_prompt_seq();   /* before the read */
+    int mv = button_mv();
+    btn_key_t now = key_at(mv);   /* not read: no key, so a dead ADC still ends a press */
     if (now != s_key_seen) {
         s_key_seen = now;
         s_key_count = 0;
     }
-    if (now == s_key || ++s_key_count < BTN_STABLE) {
-        return 0;
+    unsigned ev = 0;
+    if (now != s_key && ++s_key_count >= BTN_STABLE) {
+        ev = key_edges(s_key, false) | key_edges(now, true);
+        if (now != KEY_NONE) muse_input_press_seen_up(up_seq[now]);
+        s_key = now;
     }
-    unsigned ev = key_edges(s_key, false) | key_edges(now, true);
-    s_key = now;
+    if (mv < 0) {
+        return ev;   /* but no key seen up, and nothing held back */
+    }
+    for (int k = KEY_UP; k <= KEY_OK; k++) {
+        if (s_key != (btn_key_t)k && now != (btn_key_t)k) up_seq[k] = seq;
+    }
+    if (now != s_key) {
+        muse_input_key_unsettled();
+    }
     return ev;
 }
 
