@@ -1121,6 +1121,101 @@ static void opengnd_touch(void) {
     muse_input_set_arm_touch_read(NULL);
 }
 
+/* The S3 LCD-3.49's touch (its own read, through muse_touch.c's): a read that fails is no lift, but a press it can't
+ * read any more still ends once the panel's reports stop for longer than their gap, as with no report. */
+static int lcd_lvgl(void) {
+    static lv_indev_t indev;
+    lv_indev_data_t d = { .state = LV_INDEV_STATE_RELEASED };
+    clock_us += 30000;
+    read_cb(&indev, &d);
+    return d.state;
+}
+static bool lcd_arm_read(void) { lcd_lvgl(); return true; }
+static void lcd_reset(void) {
+    reset();
+    board.touch = true;
+    s_board_read = lcd349_touch_read;
+    muse_input_set_arm_touch_read(lcd_arm_read);
+    lcd_finger = lcd_fail = false;
+    lcd_lvgl();
+}
+static void lcd349_touch(void) {
+    lcd_reset();
+    lcd_finger = true;
+    assert(lcd_lvgl() == LV_INDEV_STATE_PRESSED);  /* a face hold */
+    lcd_fail = true;                               /* the touch bus dies */
+    assert(lcd_lvgl() == LV_INDEV_STATE_PRESSED);  /* within the reports' gap */
+    int state = LV_INDEV_STATE_PRESSED;
+    for (int i = 0; i < 3; i++) state = lcd_lvgl();
+    assert(state == LV_INDEV_STATE_RELEASED);      /* past it: the hold ends */
+    prompt(1000);                                  /* the arming's read fails */
+    assert(!muse_input_touch_now());
+    lcd_fail = false; lcd_lvgl();                  /* read down: no lift seen since before the prompt */
+    assert(screen_confirm() && !confirms && pending);
+    lcd_finger = false; lcd_lvgl();
+    lcd_finger = true; lcd_lvgl();
+    assert(screen_confirm() && confirms == 1);
+
+    lcd_reset();                                   /* the panel answering: the first tap confirms */
+    prompt(1000);
+    assert(muse_input_touch_now() == muse_link_prompt_seq());
+    lcd_finger = true; lcd_lvgl();
+    assert(screen_confirm() && confirms == 1);
+    muse_input_set_arm_touch_read(NULL);
+}
+
+/* The AI Passport's button ladder (one ADC): a read that fails is no key up, but counts as no key for the debounce, so
+ * a dead ADC still ends a held talk press. Armed with DOWN (aux) up, one press confirms; pressed while no read works,
+ * or held from before the prompt through failed reads that end its press, it confirms nothing until let go and
+ * pressed again. */
+static void passport_reset(void) {
+    reset();
+    board.poll_buttons = passport_poll;
+    s_aux_down = false; ap_mv = 3300;
+    aux_run(0, 50);
+}
+static unsigned passport_polls(int n) {
+    unsigned ev = 0;
+    for (int i = 0; i < n; i++) {
+        uint32_t up;
+        clock_us += 10000;
+        ev |= poll_keys(&up);
+    }
+    return ev;
+}
+static void passport_keys(void) {
+    passport_reset();
+    ap_mv = 1000;                                  /* OK: talk, held */
+    assert(passport_polls(3) & MUSE_BTN_TALK_PRESS);
+    ap_mv = -1;                                    /* the ADC stops answering */
+    assert(passport_polls(3) & MUSE_BTN_TALK_RELEASE);
+
+    passport_reset();
+    prompt(1000);
+    ap_mv = 300; aux_run(1000, 1100);              /* DOWN pressed after the prompt */
+    assert(confirms == 1 && !pending);
+
+    passport_reset();
+    ap_mv = -1;
+    prompt(1000);
+    aux_run(1000, 1100);                           /* pressed while no read works */
+    ap_mv = 300; aux_run(1100, 1200);              /* read down: no up seen under the prompt */
+    assert(!confirms && pending);
+    ap_mv = 3300; aux_run(1200, 1300);
+    ap_mv = 300; aux_run(1300, 1400);
+    assert(confirms == 1 && !pending);
+
+    passport_reset();
+    ap_mv = 300; aux_run(50, 1000);                /* held from before */
+    prompt(1000);
+    ap_mv = -1; aux_run(1000, 1100);               /* failed reads end the press */
+    ap_mv = 300; aux_run(1100, 1200);              /* read down again: still no up seen under the prompt */
+    assert(!confirms && pending);
+    ap_mv = 3300; aux_run(1200, 1300);
+    ap_mv = 300; aux_run(1300, 1400);
+    assert(confirms == 1 && !pending);
+}
+
 #if CONFIG_MUSE_BOARD_ESP_VOCAT_1_2
 /* The ESP-VoCat's CST816S touch, read after its interrupt (board_echoear.c through muse_touch.c's read). Lifted at
  * start (display_start's read) with no interrupt since, the prompt's arming read needs no bus read and the first tap
@@ -1236,13 +1331,15 @@ int main(int argc, char **argv) {
 #endif
     else if (!strcmp(argv[1], "wio_wake")) wio_wake_key();
     else if (!strcmp(argv[1], "opengnd_touch")) opengnd_touch();
+    else if (!strcmp(argv[1], "lcd349_touch")) lcd349_touch();
+    else if (!strcmp(argv[1], "passport_keys")) passport_keys();
     else return 2;
     return 0;
 }
 '''
 
 NEW_BOARD_FAKES = r'''
-/* The Wio Tracker L2's PCA9555 and the OpenGND S1's CST226SE on one fake I2C bus. */
+/* The Wio Tracker L2's PCA9555, the OpenGND S1's CST226SE and the S3 LCD-3.49's touch on one fake I2C bus. */
 #include <stddef.h>
 #ifndef ESP_OK
 #define ESP_OK 0
@@ -1254,9 +1351,10 @@ NEW_BOARD_FAKES = r'''
 typedef int i2c_master_dev_handle_t;
 static muse_gpio_button_t s_talk;
 static bool s_aux_down;
-static const i2c_master_dev_handle_t s_expander = 1, s_touch_dev = 2;
+static const i2c_master_dev_handle_t s_expander = 1, s_touch_dev = 2, s_tp = 3;
 static uint8_t wio_inputs = 0xff;
 static bool wio_fail, gnd_finger;
+static bool lcd_finger, lcd_fail;
 enum { GND_FRAME_OK, GND_FRAME_FAIL, GND_FRAME_UNSYNCED };
 static int gnd_frame;
 static int i2c_master_transmit_receive(i2c_master_dev_handle_t dev, const uint8_t *w, size_t wn, uint8_t *r, size_t rn,
@@ -1265,6 +1363,12 @@ static int i2c_master_transmit_receive(i2c_master_dev_handle_t dev, const uint8_
     if (dev == s_expander) {
         if (wio_fail) return -1;
         r[0] = wio_inputs;
+        return ESP_OK;
+    }
+    if (dev == s_tp) {   /* the S3 LCD-3.49's touch: a finger's record, or none */
+        if (lcd_fail) return -1;
+        memset(r, 0, rn);
+        if (lcd_finger) { r[1] = 1; r[3] = 10; r[5] = 10; }
         return ESP_OK;
     }
     if (gnd_frame == GND_FRAME_FAIL) return -1;
@@ -1278,6 +1382,15 @@ static int i2c_master_transmit(i2c_master_dev_handle_t dev, const uint8_t *w, si
     (void)dev; (void)w; (void)wn; (void)ms;
     return ESP_OK;
 }
+'''
+
+AI_PASSPORT_FAKES = r'''
+/* The AI Passport's button ladder: the millivolts read, -1 when the ADC read fails. */
+#ifndef MUSE_BTN_UP
+#define MUSE_BTN_UP (1u << 4)
+#endif
+static int ap_mv = 3300;
+static int button_mv(void) { return ap_mv; }
 '''
 
 VOCAT_TOUCH_FAKES = r'''
@@ -1842,6 +1955,18 @@ class PairingFreshPress(unittest.TestCase):
         gnd = (MUSE / "boards/board_opengnd_sku01.c").read_text()
         code += "\n".join(re.findall(r"^#define (?:TOUCH_REG_DATA|TOUCH_CMD_CLEAR|LCD_H_RES|LCD_V_RES)\b.*", gnd, re.M))
         code += "\n" + block(gnd, "static void touch_read_cb(", "\nstatic lv_display_t *display_start(")
+        lcd = (MUSE / "boards/board_waveshare_s3_lcd349.c").read_text()
+        code += "\n".join(re.findall(r"^#define (?:LCD_W|LCD_H)\b.*", lcd, re.M))
+        code += "\n" + block(lcd, "static void touch_read(lv_indev_t", "\nstatic uint32_t tick_ms(").replace(
+            "static void touch_read(", "static void lcd349_touch_read(", 1)
+        passport = (MUSE / "boards/board_ai_passport.c").read_text()
+        code += AI_PASSPORT_FAKES
+        code += "\n".join(re.findall(r"^#define BTN_(?:UP_MAX_MV|DOWN_MAX_MV|OK_MAX_MV|STABLE)\b.*", passport, re.M))
+        code += "\n" + block(passport, "typedef enum { KEY_NONE", "\n")
+        code += "\nstatic btn_key_t s_key, s_key_seen;\nstatic uint8_t s_key_count;\n"
+        code += block(passport, "static btn_key_t key_at(int mv)", "\nstatic btn_key_t read_key(void)")
+        code += block(passport, "static unsigned key_edges(", "\nstatic esp_err_t gauge_read(").replace(
+            "static unsigned poll_buttons(void)", "static unsigned passport_poll(void)", 1)
         code += "\n#if CONFIG_MUSE_BOARD_ESP_VOCAT_1_2\n" + VOCAT_TOUCH_FAKES
         code += block(echoear, "/* A read that works with no finger", "#else\n#define TOUCH_REG_NO_AUTO_SLEEP")
         code += block(echoear, "static void touch_read(lv_indev_t", "static unsigned poll_buttons(").replace(
@@ -2024,6 +2149,12 @@ class PairingFreshPress(unittest.TestCase):
 
     def test_opengnd_touch_report_not_read_is_no_lift(self):
         self.run_case("opengnd_touch")
+
+    def test_lcd349_touch_not_read_is_no_lift_yet_a_dead_bus_ends_the_hold(self):
+        self.run_case("lcd349_touch")
+
+    def test_ai_passport_ladder_not_read_is_no_key_up_yet_a_dead_adc_ends_the_press(self):
+        self.run_case("passport_keys")
 
     def test_the_bench_confirms_in_a_release_build_too(self):
         self.run_case("bench", "muse_rel")

@@ -1331,10 +1331,48 @@ its constants.
   Enter on a keyboard) or, for a first setup, the talk key (the Link button
   on boards without the full UI, taken at its down edge,
   `button_set_confirm()`): no hold and no minimum or maximum press time, but
-  a key or touch that went down before the prompt showed (armed at its first
-  frame on a screen; on the reTerminal Sticky, after the last of the five
-  short pulses that draw it) never confirms it, not even at its release; the next
-  press does (an order check with no timing, `muse_link_prompt_seq()`). A
+  a key or touch last seen up before the prompt showed (armed once the frame
+  that shows it is on the panel; on the reTerminal Sticky, after the last of
+  the five short pulses that draw it) never confirms it, not even at its
+  release, however late it's reported; the next press does (an order check
+  with no timing: a press counts from where its key was last seen up,
+  `muse_link_prompt_seq()`; as the prompt arms its keys and touch are read
+  in that same step, so one up then counts as seen up and its first press
+  confirms however late the input task polls next). Each source arms on its
+  own, never on a timeout: the prompt takes a key's press once the keys have
+  been read under it with every key's debouncer resolved (a key released
+  while the polls stalled, still debounced down, has its release debounced
+  first; keys that never settle hold it only a few polls), and a tap once the
+  touch has been read under it. Each read runs at once or, when it can't run
+  yet (a poll under way holds the keys, a touch panel polled on a task of its
+  own hasn't read since, the Link button's read is under way), at that
+  source's next real read; a press before then confirms nothing and the next
+  one does. A touch panel that fails or sleeps never holds a key
+  press back, and a failed touch read is no lift. A debounced key's
+  press starts at its debounced edge and counts from the last sample that
+  read the key up: one down at the arming's read needs a release first,
+  debounced yet or not (a key held through a gap in the polls too), and one
+  that began before the prompt counts only if its contact bounce opened it
+  again at or after that read (the accepted tolerance: within one debounce
+  interval plus contact bounce of the prompt). If
+  the panel's adapter gives up a transfer of that frame, the prompt arms
+  only on a later frame; a direct RGB panel's arms once two VSYNCs have
+  passed since the frame was rendered. A Home Link status display (the
+  light, the OLED, the LED matrix, an e-paper screen) arms it once the cue
+  shows (the light's first step of the blue breathing that's lit and
+  written, on a status screen's bars the first that isn't black as the
+  panel encodes it, the words written, the "!" lit, the refresh done; a
+  refresh of another card over an e-paper prompt hides it as it starts) and keeps it
+  on while it waits, over an image or a status that came in meanwhile; a
+  voice or volume frame over the light hides it until the cue is back. A
+  display or light that can't show the prompt never arms it: a status
+  display whose writes keep failing, or that fails to start, leaves that
+  unit unable to confirm a setup by its button (a known limit). Showing counts skip 0 and can't wrap
+  in a device's life. The Core2's power key reports only a finished click
+  and has no level to read, so the first click after the prompt is on show
+  never confirms it and the next one does: from a dark screen that's three
+  clicks (the one that wakes it, one that confirms nothing, the confirm);
+  its touch buttons and the Confirm disc take one press. A
   scripted or bench key press confirms as a real one does (on release builds
   the console words that change state stay refused over Bluetooth); on a
   release build a scripted or bench touch on the Confirm control never does,

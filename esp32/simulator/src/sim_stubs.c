@@ -327,3 +327,16 @@ void network_proxy_wipe(void *data, unsigned len) { memset(data, 0, len); }
 void muse_avatar_refresh(void) {}
 void muse_avatar_clear(void) {}
 const char *muse_avatar_status(void) { return "not in the simulator"; }
+
+/* The panel's transfers here never fail; a test can count one as given up (muse_board.h). */
+static uint32_t s_display_faults;
+void muse_display_fault(void) { s_display_faults++; }
+uint32_t muse_display_faults(void) { return s_display_faults; }
+/* No frame buffer is scanned here, unless a test counts VSYNCs itself (as a direct RGB board does). */
+bool g_sim_scanned_fb;
+uint32_t g_sim_scans;
+bool muse_display_scans(uint32_t *scans)
+{
+    *scans = g_sim_scans;
+    return g_sim_scanned_fb;
+}

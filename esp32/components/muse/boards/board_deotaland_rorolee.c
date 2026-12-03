@@ -246,6 +246,9 @@ static esp_err_t draw_turned(lv_display_t *disp, esp_lcd_panel_handle_t panel, i
         }
     }
     const esp_err_t err = lv_display_flush_is_last(disp) ? send_frame() : ESP_OK;
+    if (err != ESP_OK) {
+        muse_display_fault();               /* the frame isn't on the panel */
+    }
     lv_display_flush_ready(disp);           /* the transfers are over */
     return err;
 }

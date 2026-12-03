@@ -64,6 +64,7 @@ static bool muse_link_confirm_press(uint32_t up_seq) { (void)up_seq; return link
 static bool muse_link_confirm_key_press(uint32_t up_seq) { (void)up_seq; return link_press(); }
 __attribute__((unused)) static uint32_t muse_link_prompt_seq(void) { return 0; }
 static uint32_t muse_input_touch_press_seq(void) { return 0; }
+static uint32_t muse_input_touch_now(void) { return 0; }
 static atomic_uint s_touch_down_seq;
 static uint32_t s_up_seq;
 static bool muse_state_asleep(void) { return false; }
@@ -98,6 +99,7 @@ static int s_pair_code_obj, indev_obj;
 static void *s_pair_code = &s_pair_code_obj;
 static bool s_ok_down;
 static uint32_t s_ok_seq;   /* the setup prompt's showing at the tap's down (muse_link_prompt_seq) */
+static pair_ok_t s_ok_card;   /* the card the tap went down on */
 static lv_indev_t *lv_indev_active(void) { return (lv_indev_t *)&indev_obj; }
 static void lv_indev_get_point(lv_indev_t *indev, lv_point_t *pt) { (void)indev; pt->x = pt->y = 0; }
 static bool lv_obj_hit_test(void *obj, const lv_point_t *pt) { (void)obj; (void)pt; return true; }

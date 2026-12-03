@@ -187,20 +187,41 @@ bool muse_link_hatch_vm(const char *want_vm, char *vm_id, size_t id_cap, char *v
  * reported late when the prompt armed confirms nothing. On a set-up gadget the
  * talk key never confirms a re-setup outside setup mode: its press dismisses
  * the prompt (no talk turn). With a prompt up, a press on a sleeping screen
- * (any of these) only wakes it. */
+ * (any of these) only wakes it. While Muse's state is off its prompt
+ * (MUSE_LINK_CONFIRM) no press of any kind confirms a pairing Link still
+ * waits on: nothing orders it after a showing. */
 bool muse_link_confirm_press(uint32_t up_seq);
 bool muse_link_talk_press(uint32_t up_seq);
-/* The pairing prompt's showings, counted: bumped as each prompt arms, when it
- * first shows on the screen (a UI that draws it: muse_link_prompt_shown), else
- * as the state becomes MUSE_LINK_CONFIRM, and again whenever Link arms a new
- * prompt under it (a takeover's). A press source reads it before each sample of
- * its key; a press counts only if its key was seen up after the showing now
- * armed (ordering, not time). Declared in muse_press_order.h, for the key drivers. */
+/* muse_link_prompt_seq(), the pairing prompt's showings, counted: bumped as
+ * each prompt arms, when it first shows on the screen (a UI that draws it:
+ * muse_link_prompt_shown), else as the state becomes MUSE_LINK_CONFIRM, and
+ * again whenever Link arms a new prompt under it (a takeover's) or another
+ * prompt takes the screen (muse_link_showing_new). A press source reads it
+ * before each sample of its key; a press counts only if its key was seen up
+ * after the showing now armed (ordering, not time). Declared in
+ * muse_press_order.h, for the key drivers. */
+/* The prompt now up is armed (on show, and the keys read under its showing). */
 bool muse_link_prompt_armed(void);
+/* From muse_input.c: the keys have been read under showing seq (muse_input_prompt_armed); an arming of that showing or
+ * an earlier one under way completes, and takes presses from now on. A touch counts only from its own reads under the
+ * showing (muse_input_touch_sample, muse_input_touch_now), so a touch panel that fails or sleeps never holds it. */
+void muse_link_prompt_read(uint32_t seq);
 /* Once, before any prompt: a screen draws the prompt (muse_ui.c, the e-paper UI); each prompt
- * then arms at its first showing, which the UI reports. */
+ * then arms at its first showing, which the UI reports once the frame that shows it is on the
+ * panel. */
 void muse_link_set_prompt_ui(void);
 void muse_link_prompt_shown(void);
+/* Another prompt (the update's card, muse_ui.c) is on show as of the showing this returns: it counts showings with
+ * this prompt's, so a press seen up only before it is older, and this prompt, which it replaces on the screen, arms
+ * again at its own next showing. */
+uint32_t muse_link_showing_new(void);
+/* Another prompt with no screen of its own comes on show beside this one (the e-paper UI's update prompt,
+ * muse_local_press_set_showing): a new showing for it, the keys read under it before this returns; this prompt stays
+ * armed (a key seen up after the new showing was seen up after its own too). */
+uint32_t muse_link_showing_add(void);
+/* The prompt is armed (or its arming's reads are under way) and still the one Link waits on (a takeover's new prompt
+ * disarms it, to arm at its own showing): false asks the UI for a frame to show it. */
+bool muse_link_prompt_current(void);
 /* The prompt is up but not on show (the passkey replaced it on its card,
  * another view covers it, the screen went dark): disarmed, so no press
  * confirms it until it shows again, and a press that went down while it was

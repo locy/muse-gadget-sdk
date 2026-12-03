@@ -45,11 +45,18 @@
 
 static int confirms;
 static bool test_confirm_key_press(uint32_t up_seq);
+/* muse_input.c's touch order, fed by each read of the panel (read_touch, as muse_touch.c's read does): a read with no
+ * finger counts the touch as up under the showing then; a touch-down takes the last such read. */
+static uint32_t touch_up_seq, touch_press_seq;
+static bool touch_was_down;
+static uint32_t test_touch_press_seq(void) { return touch_press_seq; }
 static bool touch_real = true;   /* the touch is a finger's, not a bench press */
 static bool test_touch_real(void) { return touch_real; }
 #define muse_link_confirm_key_press test_confirm_key_press   /* the setup prompt's confirm, counted */
 #define muse_touch_real test_touch_real
+#define muse_input_touch_press_seq test_touch_press_seq
 #include "../../components/muse/muse_ui.c"
+#undef muse_input_touch_press_seq
 #undef muse_touch_real
 #undef muse_link_confirm_key_press
 
@@ -73,8 +80,29 @@ void mg_ble_update_ui_clear(void) { s_upd_state = 0; }
 const char *mg_ble_update_stop_text(void) { return "Nothing was installed"; }
 void mg_ble_update_ui_shown(uint8_t state) { (void)state; }
 bool mg_ble_ptt_ready(void) { return false; }
+/* Each prompt counted as it starts, and the showing that put it on show: a press counts only if seen up at that
+ * showing or later (muse_local_press.c). */
+static uint32_t s_gen, s_shown_gen, s_shown_seq;
+static bool s_shown_any;
+static void ask(void) { s_prompting = true; s_gen++; }
 bool muse_local_press_prompting(void) { return s_prompting; }
-bool muse_local_press_note(const char *what) { (void)what; if (!s_prompting) return false; notes++; s_prompting = false; return true; }
+uint32_t muse_local_press_prompt_gen(void) { return s_gen; }
+void muse_local_press_shown(uint32_t gen, uint32_t seq)
+{
+    if (gen == s_gen) {
+        s_shown_gen = gen;
+        s_shown_seq = seq;
+        s_shown_any = true;
+    }
+}
+bool muse_local_press_note(const char *what, uint32_t up_seq)
+{
+    (void)what;
+    if (!s_prompting || !s_shown_any || s_shown_gen != s_gen || (int32_t)(up_seq - s_shown_seq) < 0) return false;
+    notes++;
+    s_prompting = false;
+    return true;
+}
 void muse_local_press_cancel(const char *what) { (void)what; if (s_prompting) { cancels++; s_prompting = false; } }
 
 /* The video view: open, but this frame not drawn (a call's calling screen or a stall over it), so the frame goes on
@@ -90,6 +118,12 @@ static void read_touch(lv_indev_t *indev, lv_indev_data_t *data)
     (void)indev;
     data->point = finger;
     data->state = down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+    if (!down) {
+        touch_up_seq = muse_link_prompt_seq();
+    } else if (!touch_was_down) {
+        touch_press_seq = touch_up_seq;
+    }
+    touch_was_down = down;
 }
 
 static void touch(int x, int y, bool pressed)
@@ -145,14 +179,22 @@ static void go_dark(void)
     assert(s_dark && !lv_obj_has_flag(s_cover, LV_OBJ_FLAG_HIDDEN));
 }
 
-/* The chrome's next 4 Hz pass (the card, its Confirm and whether it's on show). */
-static void chrome(void)
+/* The chrome's next 4 Hz pass (the card, its Confirm and whether it's on show), without the frames that follow. */
+static void chrome_only(void)
 {
     static float now = 1.0f;
     now += 1.0f;
     update_chrome(now);
     lv_obj_update_layout(lv_screen_active());
     lv_obj_update_layout(lv_layer_top());
+}
+
+/* ...and the refreshes after it: the prompt arms once the frame that shows it is on the panel. */
+static void chrome(void)
+{
+    chrome_only();
+    lv_refr_now(NULL);
+    lv_refr_now(NULL);
 }
 
 static void disc_center(int *x, int *y)
@@ -193,6 +235,18 @@ int main(int argc, char **argv)
     lv_obj_update_layout(lv_screen_active());
     int x, y;
 
+    /* A panel read only while touched (an interrupt-driven touch: no read between touches, none since the last lift
+     * before the prompt): the read as the prompt arms counts the finger as up, so the first tap confirms. */
+    sim_services_set_link_state(MUSE_LINK_CONFIRM);
+    chrome();
+    confirms = 0;
+    disc_center(&x, &y);
+    touch(x, y, true);
+    touch(x, y, false);
+    assert(confirms == 1);
+    sim_services_set_link_state(MUSE_LINK_ONLINE);
+    chrome();
+
     /* A first setup and a re-setup alike: the prompt (link confirm) puts the disc up; a tap on it confirms once, a
      * tap elsewhere doesn't. */
     for (int set_up = 0; set_up < 2; set_up++) {
@@ -227,6 +281,27 @@ int main(int argc, char **argv)
         sim_services_set_link_state(MUSE_LINK_ONLINE);
         chrome();
         assert(lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN) && s_pair_ok == PAIR_OK_NONE);
+    }
+
+    /* A tap on the disc before the frame that shows it is on the panel (the card unhidden, its refresh not run, or
+     * run but its transfer not yet waited out) confirms nothing; once it is, a tap does. */
+    for (int set_up = 0; set_up < 2; set_up++) {
+        sim_services_set_paired(set_up);
+        sim_services_set_link_state(MUSE_LINK_CONFIRM);
+        chrome_only();
+        assert(!lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN) && s_pair_ok == PAIR_OK_SETUP);
+        confirms = 0;
+        disc_center(&x, &y);
+        tap(x, y);
+        assert(confirms == 0);
+        lv_refr_now(NULL);
+        tap(x, y);
+        assert(confirms == 0);
+        lv_refr_now(NULL);
+        tap(x, y);
+        assert(confirms == 1);
+        sim_services_set_link_state(MUSE_LINK_ONLINE);
+        chrome();
     }
 
     /* A finger already down when the prompt shows (on the face, where the disc comes up): its release confirms
@@ -276,7 +351,7 @@ int main(int argc, char **argv)
     /* The update card: the disc's tap is the update's (on_any_press, the indev's point), never a setup confirm; a
      * tap elsewhere cancels it. */
     s_upd_state = MG_BLE_UPDATE_UI_ASK;
-    s_prompting = true;
+    ask();
     chrome();
     assert(!lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN) && s_pair_ok == PAIR_OK_UPDATE && atomic_load(&s_ask_shown));
     confirms = 0;
@@ -299,14 +374,14 @@ int main(int argc, char **argv)
     assert(notes == 0 && cancels == 0);
     touch(x, y, false);
     assert(notes == 1 && cancels == 0 && confirms == 0);
-    s_prompting = true;   /* asked again */
+    ask();   /* asked again */
     chrome();
     elsewhere(&x, &y);
     tap(x, y);
     assert(notes == 1 && cancels == 1 && confirms == 0);
     /* The asking card never goes dark: the screen's sleep (the timer, the power key) is undone by the next frame
      * (update_card_wake), so the card stays on show and its disc's tap confirms. */
-    s_prompting = true;   /* asked again */
+    ask();   /* asked again */
     chrome();
     assert(atomic_load(&s_ask_shown));
     muse_state_set_asleep(true);
@@ -326,7 +401,7 @@ int main(int argc, char **argv)
     touch(x, y, true);
     touch(x, y, true);
     s_upd_state = MG_BLE_UPDATE_UI_ASK;
-    s_prompting = true;
+    ask();
     chrome();
     assert(!lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN) && atomic_load(&s_ask_shown));
     touch(x, y, true);
@@ -335,7 +410,7 @@ int main(int argc, char **argv)
     tap(x, y);
     assert(notes == 3 && cancels == 1 && !s_prompting);
     /* An injected touch neither confirms nor cancels it. */
-    s_prompting = true;   /* asked again */
+    ask();   /* asked again */
     chrome();
     touch_real = false;
     disc_center(&x, &y);
@@ -359,6 +434,81 @@ int main(int argc, char **argv)
     assert(muse_ui_update_prompt_shown());
     tap(x, y);
     assert(notes == 4 && cancels == 1 && confirms == 0 && !s_prompting);
+    /* A tap on the update card before the frame that shows it is on the panel confirms nothing; once it is, a tap
+     * does. */
+    s_upd_state = 0;
+    s_prompting = false;
+    chrome();
+    s_upd_state = MG_BLE_UPDATE_UI_ASK;
+    ask();
+    chrome_only();
+    assert(!lv_obj_has_flag(s_pair, LV_OBJ_FLAG_HIDDEN) && s_pair_ok == PAIR_OK_UPDATE && !atomic_load(&s_ask_shown));
+    disc_center(&x, &y);
+    tap(x, y);
+    lv_refr_now(NULL);
+    tap(x, y);
+    assert(notes == 4 && cancels == 1 && s_prompting);
+    lv_refr_now(NULL);
+    assert(atomic_load(&s_ask_shown));
+    tap(x, y);
+    assert(notes == 5 && cancels == 1 && !s_prompting);
+    /* A finger down on the setup card's Confirm when an update takes the card: its release on the update's Confirm
+     * confirms neither; the next tap confirms the update. */
+    s_upd_state = 0;
+    sim_services_set_link_state(MUSE_LINK_CONFIRM);
+    chrome();
+    assert(s_pair_ok == PAIR_OK_SETUP);
+    confirms = 0;
+    disc_center(&x, &y);
+    touch(x, y, true);
+    touch(x, y, true);
+    s_upd_state = MG_BLE_UPDATE_UI_ASK;
+    ask();
+    chrome();
+    assert(s_pair_ok == PAIR_OK_UPDATE && atomic_load(&s_ask_shown));
+    assert(lv_obj_hit_test(s_pair_code, &(lv_point_t){x, y}));   /* let go on the control */
+    touch(x, y, false);
+    assert(notes == 5 && confirms == 0 && s_prompting);
+    disc_center(&x, &y);
+    tap(x, y);
+    assert(notes == 6 && confirms == 0 && !s_prompting);
+    /* The panel's adapter gave a transfer up while the setup prompt's frame went out: that frame may not be on the
+     * panel, so the prompt arms only once a later one is. */
+    s_upd_state = 0;
+    sim_services_set_link_state(MUSE_LINK_ONLINE);
+    chrome();
+    sim_services_set_link_state(MUSE_LINK_CONFIRM);
+    chrome_only();
+    confirms = 0;
+    lv_refr_now(NULL);
+    muse_display_fault();
+    lv_refr_now(NULL);
+    disc_center(&x, &y);
+    tap(x, y);
+    assert(confirms == 0);
+    lv_refr_now(NULL);
+    lv_refr_now(NULL);
+    tap(x, y);
+    assert(confirms == 1);
+    /* A panel that scans its frame buffer itself (direct RGB): its refreshes say nothing about the scan, so the
+     * prompt arms only once two VSYNCs have passed since its frame was rendered. */
+    extern bool g_sim_scanned_fb;
+    extern uint32_t g_sim_scans;
+    g_sim_scanned_fb = true;
+    sim_services_set_link_state(MUSE_LINK_ONLINE);
+    chrome();
+    sim_services_set_link_state(MUSE_LINK_CONFIRM);
+    chrome();
+    confirms = 0;
+    g_sim_scans++;
+    lv_refr_now(NULL);
+    tap(x, y);
+    assert(confirms == 0);
+    g_sim_scans++;
+    lv_refr_now(NULL);
+    tap(x, y);
+    assert(confirms == 1);
+    g_sim_scanned_fb = false;
     puts("PASS confirm disc");
     return 0;
 }

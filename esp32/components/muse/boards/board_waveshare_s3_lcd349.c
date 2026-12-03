@@ -63,6 +63,7 @@
 
 #include "muse_audio.h"
 #include "muse_board.h"
+#include "muse_press_order.h"
 #include "muse_mem.h"
 
 static const char *TAG = "board";
@@ -262,6 +263,7 @@ static void flush(lv_display_t *disp, const lv_area_t *area, uint8_t *px)
             memcpy(s_chunk[k], s_fb + (size_t)y * LCD_W * 2, CHUNK_BYTES);
             if (esp_lcd_panel_draw_bitmap(s_panel, 0, y, LCD_W, y + CHUNK_ROWS, s_chunk[k]) != ESP_OK) {
                 xSemaphoreGive(s_chunk_free);
+                muse_display_fault();   /* that piece isn't on the panel */
             }
             k ^= 1;
         }
@@ -291,6 +293,9 @@ static void touch_read(lv_indev_t *indev, lv_indev_data_t *data)
     static int64_t last_us;
     uint8_t d[32];
     bool ok = i2c_master_transmit_receive(s_tp, cmd, sizeof(cmd), d, sizeof(d), 20) == ESP_OK;
+    if (!ok) {
+        muse_input_touch_unread();   /* not read: no lift is counted, though the hold below still ends */
+    }
     bool fresh = false;
     for (int i = 0; ok && i < 14; i++) {
         fresh = fresh || d[i] != 0xD3;

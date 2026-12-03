@@ -121,6 +121,8 @@ static void (*registered_start)(lv_event_t *);
 static int token;
 static bool dma_active, waiter, notify_yield, fake_woken;
 static unsigned submitted, completed, gives, notifies, blocking_takes, drains, waits, early_skips;
+static unsigned display_faults;
+static void muse_display_fault(void) { display_faults++; }
 
 static void require(bool condition, const char *why)
 {
