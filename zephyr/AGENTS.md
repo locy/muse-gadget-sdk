@@ -469,13 +469,75 @@ statuses, `link_pairing.c` session, `app.c` phases):
   very fast (50/50), and 3 quick blinks follow `auth_ok`. A first setup and
   a re-setup (**setting a set-up gadget up again**) are confirmed alike, by
   ONE press of the button: no hold, no press time (host
-  `test_resetup_one_press`, BabbleSim `setup`), but only a press that began
-  after the prompt armed: arming it marks the button's queue
-  (`mg_button_flush_injected()`), and a press queued or down then (a
-  debounced press that began before it, `mg_input_after_arm()`) is taken by
-  the prompt with its release and confirms nothing, set up or not, in setup
-  mode or not; the next press confirms (`mg_setup_button_at()`, host
-  `test_press_before_prompt_never_confirms`). On release
+  `test_resetup_setup_mode`, BabbleSim `setup`), but only a press that began
+  after the prompt showed. The prompt is put up with confirm_required sent
+  (`mg_button_flush_injected()`: the button's queue is marked, nothing from
+  before counts), and it shows when the LED tick lights its cue: in that
+  work item, on the system work queue where gpio-keys samples each key and
+  reports every change, the tick puts a marker into the input stream and
+  then outputs the cue's first frame, its pattern started over so the frame
+  is lit; the showing (a counter, `mg_button_prompt_ready()`,
+  `mg_button_prompt_shown()`) begins once that lit frame is written. A real
+  press counts only if its key was seen up in that showing
+  (`mg_button_press_counts()`, `src/mg_input_policy.h`). Counters decide
+  it, never a clock: the stream orders the marker against every gpio-keys
+  report and loses none (input is synchronous,
+  `CONFIG_INPUT_MODE_SYNCHRONOUS` in `prj.conf`: each report runs the
+  input callbacks where it is made, so no queue can drop a release), so
+  the key's state at the marker is its debounced state as the cue lit
+  (down from its reported press to its reported release), and the tick
+  reads the key's pin right before the marker (`mg_button.c`
+  `keys_read_up()`; read only, gpio-keys owns the pin); the key's up
+  evidence is both up there, or a release later in the stream than the
+  showing's marker. A key down at the pin but not reported yet (in
+  gpio-keys' debounce, or its work stalled), or whose read failed, gets
+  nothing from the marker; while the showing lasts the tick reads it again
+  at each frame of the cue and sends the marker again once it reads up, so
+  a pulse gpio-keys debounces away costs no press. A key up when the cue
+  lit counts at its first press, however long before the next sample. A press reported
+  before the cue lit, or still held then, is taken by the prompt with its
+  release and confirms nothing, set up or not, in setup mode or not; its
+  release is up evidence, so the next press confirms
+  (`mg_setup_button_at()`, host `test_press_before_prompt_never_confirms`,
+  `test_button`). A press is its debounced edge and counts from the last
+  read that found its key up: one that began before the cue lit counts
+  only if its contact bounce read up at one of those reads.
+  A takeover's prompt is put up again on the cue that stays lit: a new
+  showing, its pattern started over, so a key down since the earlier one
+  needs its release first. Whatever stops the cue showing ends its showing
+  and its return begins a new one, on a lit frame: a higher cue, the buzz's
+  solid light, the LED going dark, a failed write. A prompt put up again
+  or hidden as a showing is published (any thread) never keeps it: both
+  happen under one lock. A board that picks Zephyr's threaded input mode
+  (the input thread and its queue) still confirms: a queue with no room
+  for the marker holds the cue (the LED keeps what it shows) until the
+  marker is in, and a release the full queue dropped leaves the key down
+  in the stream, so the first press after the next cue confirms nothing
+  and the one after it does (host `test_button_threaded`). Input callbacks
+  run on the system work queue (gpio-keys' work item), as every input
+  reporter does (a board that enables the input shell keeps sw0 a
+  gpio-keys key): keep them short; they must not sleep, wait on that queue
+  or take the update lock.
+  Putting up the update prompt never voids a setup press already queued,
+  and the reverse: each prompt goes by its own showing. Only the button's
+  own marker counts (a private sender: another device's vendor event, or
+  the input shell's, is ignored), and only sw0's gpio-keys device is the
+  button (another device's ENTER, or the input shell's, is neither a press
+  nor a release of it; a board whose sw0 isn't a gpio-keys key takes ENTER
+  from any device). The showing counter skips 0 and would come back to a
+  value only after 2^32 showings, which no gadget reaches. Known limits:
+  an update key whose board doesn't define `mg_board_update_key_level()`
+  goes by its debounced state alone; a status
+  LED whose writes keep failing never shows the cue, so the button can't
+  confirm on that unit (fail closed).
+  These rules are covered by the host tests (`test_button` drives
+  `src/mg_button.c` and the LED tick against a fake input stream), not by
+  a hardware test: on a board they rely on gpio-keys sampling and
+  reporting on the system work queue, as Zephyr's driver does
+  (`test_button` builds in `prj.conf`'s input mode).
+  `mg_core_button()` and `mg_core_button_from()` carry no input-stream
+  evidence: a real press through them never confirms a prompt (the
+  button's own presses come through `mg_button.c`). On release
   builds only the button's own press confirms, set up or not, in setup mode
   or not: an injected one (the USB console's `d`) is taken by the prompt,
   never push-to-talk, and confirms nothing (`mg_setup_button(real)`, host
@@ -1203,7 +1265,14 @@ against Zephyr's MCUmgr):
   its update writes get 11, never asked, set up or not
   (`mg_ota_smp_closed()`); reads stay open, and the way back is the
   button's SAFE or SWD. Only a press queued after the prompt started
-  counts; the prompt (and its light) ends with its link; a setup's commit
+  counts, and a real one only if its key was seen up while the LED showed
+  the update cue (as Link setup's press, above): the prompt is put up under
+  the update lock (`mg_button_flush_injected()`), each tick that lights its
+  cue after marking the input stream begins a showing, a cue covering it (the setup
+  prompt, the mic's light, the buzz) ends that showing and its return
+  begins a new one, and `mg_ota_prompt_take()` checks the press's showing
+  under the same lock, so a press taken before a newer prompt, or while
+  the cue was covered, never answers it (host `test_button`); the prompt (and its light) ends with its link; a setup's commit
   and Forget (`mg_setup_store_erased()`) drop the prompt, the binding, the
   covered change and the transfer the link's proof started (its proof ends
   with the token; the wired console's arm stays); the prompt's blink never covers the
@@ -1239,7 +1308,19 @@ against Zephyr's MCUmgr):
   `test_update_window`, `test_update_vectors`; smp_link's `--release`
   plays the release rule in `Gate`, `CarryOn`, `Owner`, `SourceGen`). A
   board with a dedicated update key (`CONFIG_MG_UPDATE_KEY`, off by
-  default) answers the prompt with one press of it; the XIAO's one key is
+  default) answers the prompt with one press of it, by the same rule, only
+  while the LED shows the update cue: it calls `mg_core_update_key()` from
+  its input callback for the key's presses and releases (a gpio-keys key;
+  the callback runs in gpio-keys' work item on the system work queue) and
+  defines `mg_board_update_key_level()` to read the key's pin (Board
+  hooks):
+  the key's state comes from those events, so a key up when the cue lit
+  counts at its first press. `mg_core_update_key()` never blocks there: it
+  records the key's order and queues the press with the showing its key
+  was last seen up in, and the app work queue checks it under the update
+  lock (`mg_core_update_press()`, host `test_button` with the lock held as
+  the key reports); the board's callback must not sleep, wait on the
+  system work queue or take the update lock itself. The XIAO's one key is
   its talk key. The XIAO has no streams to it (no speaker or display), so
   the rule that they need the proof has nothing to gate here. A malformed
   MCUmgr hook argument fails closed (11).
@@ -2153,6 +2234,7 @@ use none of them:
 | `mg_board_reset_cause(hw)` | the reset cause when the board knows better than hwinfo (a loader that resets into the app) | hwinfo's |
 | `mg_board_healthy()` | told at the healthy mark | nothing |
 | `mg_board_wdt_fed()` | each time the app feeds its watchdog: a board whose loader left more watchdog channels or instances running feeds them here, so they starve exactly when the app's own does | nothing |
+| `mg_board_update_key_level()` with `CONFIG_MG_UPDATE_KEY` | the update key's pin (1 down, 0 up, another negative: the read failed), read on the system work queue right before a prompt's cue lights and at its frames until it reads up; pin only, never configure it, sleep or wait | `-ENOTSUP`: the key's debounced state alone decides |
 | `mg_board_peer_restart()` | right before a restart a peer could cause (Recovery: a loader that counts boot attempts skips it) | nothing |
 | `mg_board_setup_state(complete)` | told the setup state at boot and at every change | nothing |
 | `mg_board_nus_word(cmd, out, len)` | the board's own Nordic UART console words, for words the console doesn't know; all state-changing (`mg_nus_board_word_locked()`: in a release build only on a token-proven connection) | none |
@@ -2171,7 +2253,8 @@ the controller is built into the app, so such a board sets them for its
 `hci_ipc` image itself. No test configuration builds this one (it needs
 such a board).
 
-How each is exercised: host `test_nus_policy` (the board words' lock),
+How each is exercised: host `test_button` (`mg_board_update_key_level()`),
+`test_nus_policy` (the board words' lock),
 `test_setup_board` (the board's SDK token and `mg_board_setup_state()`),
 `test_smp_gate` (`src/mg_smp_gate.c` with a board gate), `test_smp_req_gen`
 (`src/mg_smp_req_gen.c`'s reassembly wraps in `smp_bt`'s call order: a

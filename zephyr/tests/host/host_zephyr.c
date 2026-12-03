@@ -27,6 +27,7 @@
 #include <zephyr/settings/settings.h>
 
 #include "host_fakes.h"
+#include "mg_button.h"
 #include "mg_core.h"
 #include "mg_led.h"
 #include "mg_session.h"
@@ -74,10 +75,8 @@ static struct k_work_delayable *works[16];
 static int nworks;
 static uint32_t work_seq;
 
-void k_work_init_delayable(struct k_work_delayable *dw, k_work_handler_t handler)
+static void work_register(struct k_work_delayable *dw)
 {
-	memset(dw, 0, sizeof(*dw));
-	dw->work.handler = handler;
 	for (int i = 0; i < nworks; i++) {
 		if (works[i] == dw) {
 			return;
@@ -86,8 +85,16 @@ void k_work_init_delayable(struct k_work_delayable *dw, k_work_handler_t handler
 	works[nworks++] = dw;
 }
 
+void k_work_init_delayable(struct k_work_delayable *dw, k_work_handler_t handler)
+{
+	memset(dw, 0, sizeof(*dw));
+	dw->work.handler = handler;
+	work_register(dw);
+}
+
 int k_work_reschedule(struct k_work_delayable *dw, k_timeout_t delay)
 {
+	work_register(dw); /* K_WORK_DELAYABLE_DEFINE's */
 	dw->pending = true;
 	dw->due = host_now_ms + delay.ms;
 	dw->seq = ++work_seq;
@@ -118,6 +125,9 @@ uint32_t k_uptime_get_32(void)
 }
 
 int host_null_work_submits;
+bool host_hold_work;
+static struct k_work *held_work[8];
+static int nheld_work;
 
 int k_work_submit_to_queue(struct k_work_q *q, struct k_work *w)
 {
@@ -126,8 +136,28 @@ int k_work_submit_to_queue(struct k_work_q *q, struct k_work *w)
 		host_null_work_submits++;
 		return -EINVAL;
 	}
+	if (host_hold_work) {
+		for (int i = 0; i < nheld_work; i++) {
+			if (held_work[i] == w) {
+				return 0; /* already queued */
+			}
+		}
+		if (nheld_work < (int)ARRAY_SIZE(held_work)) {
+			held_work[nheld_work++] = w;
+		}
+		return 1;
+	}
 	w->handler(w);
 	return 1;
+}
+
+void host_release_work(void)
+{
+	host_hold_work = false;
+	for (int i = 0; i < nheld_work; i++) {
+		held_work[i]->handler(held_work[i]);
+	}
+	nheld_work = 0;
 }
 
 int k_msgq_put(struct k_msgq *q, const void *data, k_timeout_t timeout)
@@ -460,8 +490,9 @@ int host_proof_challenges; /* mg_core_proof_challenge */
 /* mg_button.c's, where a test links it (test_button): the prompts arm the
  * button's queue here. */
 int host_button_flushes;
-__attribute__((weak)) void mg_button_flush_injected(void)
+__attribute__((weak)) void mg_button_flush_injected(enum mg_button_prompt p)
 {
+	(void)p;
 	host_button_flushes++;
 }
 
@@ -486,16 +517,17 @@ void mg_core_link_refresh(void)
 	host_link_refreshes++;
 }
 
+/* mg_led.c's, where a test links it (test_button). */
 int host_led_events[4];
 
-void mg_led_event(enum mg_led_event e)
+__attribute__((weak)) void mg_led_event(enum mg_led_event e)
 {
 	if ((unsigned int)e < 4) {
 		host_led_events[e]++;
 	}
 }
 
-void mg_led_set(uint32_t flag, bool on)
+__attribute__((weak)) void mg_led_set(uint32_t flag, bool on)
 {
 	if (flag == MG_LED_PAIR_PENDING) {
 		host_pair_led = on;

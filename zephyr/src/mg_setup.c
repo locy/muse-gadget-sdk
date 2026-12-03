@@ -817,11 +817,14 @@ static void handle_client_finished(const struct mg_json_obj *o)
 		return;
 	}
 	s.armed = true;
-	/* A press already queued or down now is from before the prompt: it
-	 * never confirms it (mg_input_after_arm(), mg_setup_button_at()). */
-	mg_button_flush_injected();
 	takeover = false;
 	prompt_conn = mg_transport_conn_gen();
+	/* Put up before its cue is set: a real press counts only from the LED
+	 * tick that lights the cue, and only if its key was seen up there or
+	 * since (reported down or held then, however late it's delivered, it
+	 * never confirms; mg_button_prompt_ready(), mg_setup_button_at()). A
+	 * takeover's prompt is put up again on the cue that stays lit. */
+	mg_button_flush_injected(MG_BUTTON_PROMPT_SETUP);
 	mg_led_set(MG_LED_PAIR_PENDING, true);
 	LOG_INF("setup: press the button to confirm");
 #if defined(CONFIG_MG_AUTOMATION) || defined(CONFIG_MG_BENCH_MODE)
@@ -851,8 +854,8 @@ static void confirm_now(void)
 
 /* One press confirms a first setup and a re-setup alike, whatever made it
  * (the button, or scripted input): no hold, no press time; but only a press
- * that began after the prompt was armed (after_arm). While the prompt waits,
- * a press is never push-to-talk. */
+ * whose key was seen up while the prompt's cue showed (after_arm). While
+ * the prompt waits, a press is never push-to-talk. */
 bool mg_setup_button_at(bool real, bool after_arm)
 {
 	if (takeover) {
@@ -884,10 +887,10 @@ bool mg_setup_button_at(bool real, bool after_arm)
 		return true;
 	}
 	if (!after_arm) {
-		/* Queued or down when the prompt armed (a debounced press that
-		 * began before it): it confirms nothing, set up or not, in setup
-		 * mode or not; the prompt takes it (and its release), and the
-		 * next press confirms. */
+		/* Reported down or held when the prompt's cue lit (its key not
+		 * seen up since, however late delivered): it confirms nothing,
+		 * set up or not, in setup mode or not; the prompt takes it (and
+		 * its release), and the next press confirms. */
 		LOG_INF("setup: a press from before the prompt doesn't confirm it");
 		return true;
 	}

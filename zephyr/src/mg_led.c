@@ -20,6 +20,8 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 
+#include "mg_button.h"
+
 LOG_MODULE_REGISTER(mg_led, CONFIG_MG_LOG_LEVEL);
 
 #if DT_NODE_EXISTS(DT_ALIAS(led0))
@@ -127,6 +129,7 @@ static void tick_fn(struct k_work *w)
 	ARG_UNUSED(w);
 	if (atomic_get(&dark)) {
 		out(false);
+		(void)mg_button_prompt_ready(MG_BUTTON_PROMPT_NONE);
 		return;
 	}
 	/* What the callers asked for since the last tick. */
@@ -180,6 +183,9 @@ static void tick_fn(struct k_work *w)
 		LOG_INF("mg.led: command over");
 	}
 	if (buzz_until > now) {
+		/* The buzz's solid light covers a prompt's cue: no press counts
+		 * for it, and its return begins a new showing. */
+		(void)mg_button_prompt_ready(MG_BUTTON_PROMPT_NONE);
 		out(true);
 		k_work_reschedule(&tick, K_MSEC(buzz_until - now));
 		return;
@@ -192,8 +198,22 @@ static void tick_fn(struct k_work *w)
 		.heartbeat = IS_ENABLED(CONFIG_MG_LED_IDLE_HEARTBEAT),
 	};
 	const struct mg_led_pattern *p = mg_led_pick(&in);
+	enum mg_button_prompt prompt = p == mg_led_setup_prompt_pattern()    ? MG_BUTTON_PROMPT_SETUP
+				       : p == mg_led_update_prompt_pattern() ? MG_BUTTON_PROMPT_UPDATE
+									     : MG_BUTTON_PROMPT_NONE;
+	/* A confirm prompt's cue lights only once the button has marked the
+	 * input stream for its showing, in this work item (mg_button.c); until
+	 * then the LED keeps what it shows. */
+	int wait = mg_button_prompt_ready(prompt);
 
-	if (p != pat) {
+	if (wait > 0) {
+		k_work_reschedule(&tick, K_MSEC(wait));
+		return;
+	}
+	/* A new showing starts its cue's pattern over, so its first frame is
+	 * lit (both prompts' patterns begin lit), even on the pattern already
+	 * playing (a takeover, the cue back after a cover). */
+	if (p != pat || wait == MG_BUTTON_PROMPT_BEGINS) {
 		pat = p;
 		pat_start = now;
 		if (p != logged) {
@@ -204,6 +224,10 @@ static void tick_fn(struct k_work *w)
 	uint32_t t = (uint32_t)(now - pat_start);
 	bool on = mg_led_pattern_on(pat, t);
 	int rc = out(on);
+
+	/* Its showing begins only with that frame lit and written; a failed
+	 * write later ends it. */
+	mg_button_prompt_shown(prompt, rc == 0 && (on || wait != MG_BUTTON_PROMPT_BEGINS));
 	bool capturing = (in.flags & (MG_LED_STREAMING | MG_LED_RECORDING)) != 0;
 
 	if (!capturing) {
@@ -301,6 +325,7 @@ void mg_led_shutdown(void)
 	atomic_set(&dark, 1);
 	(void)k_work_cancel_delayable(&tick);
 	out(false);
+	mg_button_prompts_hidden(); /* dark: no prompt shows; its return begins a new showing */
 }
 
 void mg_led_resume(void)

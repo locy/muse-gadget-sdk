@@ -82,9 +82,11 @@ void mg_setup_disconnected(void);
  * >pair.confirm): one press confirms a first setup and a re-setup alike,
  * with no hold and no press time; on a release build only a real press
  * (real: the button's GPIO) confirms, an injected one never; and only one
- * that began after the prompt was armed (after_arm, mg_button.c: not queued
- * or down when it armed). True if a pending pairing took it (confirmed,
- * refused, or swallowed before the prompt is up), so it isn't push-to-talk.
+ * whose key was seen up while the prompt's cue showed (after_arm,
+ * mg_button.c: not reported down, or held, when the cue lit, however late
+ * delivered).
+ * True if a pending pairing took it (confirmed, refused, or swallowed
+ * before the prompt is up), so it isn't push-to-talk.
  * mg_setup_button() is a scripted confirm: after the prompt. */
 bool mg_setup_button_at(bool real, bool after_arm);
 bool mg_setup_button(bool real);

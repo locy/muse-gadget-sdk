@@ -37,8 +37,20 @@ UBSan (HOST_SANITIZERS, as in esp32/tests; empty for none), and runs them:
                      (CONFIG_MG_SDK_TOKEN_SLOT) and the slot's rules
   test_setup_board   ... and with the token from the board
                      (CONFIG_MG_SDK_TOKEN_BOARD), the board's setup-state hook
-  test_button        the button's events (src/mg_button.c): an edge before the
-                     core is up is dropped, then each reaches it in order
+  test_button        the button's events (src/mg_button.c) with the LED tick
+                     (src/mg_led.c): an edge before the core is up is
+                     dropped, then each reaches it in order; at a prompt a
+                     real press (and the update key's) counts only if its key
+                     was seen up while the LED showed the prompt's cue (the
+                     first press after it lit included), however late the
+                     input stream delivers it: the key's debounced state
+                     as the cue lit, a full input queue, another prompt put
+                     up, a buzz, a dark LED, a failed write, and another
+                     source's vendor event or ENTER; in the app's input
+                     mode (prj.conf)
+  test_button_threaded  ... in Zephyr's threaded input mode (for a board
+                     that picks it): a full queue holds the cue until its
+                     marker is in, and a release it drops costs one press
   test_gadget        the gadget basics: clock,
                      low battery, boot record, output hold
   test_smp_gate      CONFIG_MG_SMP_GATE_BOARD's gate (src/mg_smp_gate.c) on
@@ -159,9 +171,12 @@ def main():
                             str(SRC / "mg_clock.c"), str(SRC / "mg_power.c"),
                             str(SRC / "mg_led_pattern.c"), str(SRC / "mg_boot.c"), "-lm"],
             # CONFIG_MG_SMP_GATE_BOARD's gate through its MCUmgr callback.
-            # The button's events from boot: none before the core is up.
+            # The button's events from boot (none before the core is up), and
+            # a press counting at a prompt only if its key was seen up while it
+            # showed, with the LED tick that lights the prompt's cue.
             "test_button": [str(HERE / "test_button.c"), str(HERE / "host_zephyr.c"),
-                            str(SRC / "mg_button.c")],
+                            str(SRC / "mg_button.c"), str(SRC / "mg_led.c"),
+                            str(SRC / "mg_led_pattern.c")],
             "test_smp_gate": [str(HERE / "test_smp_gate.c"), str(HERE / "host_zephyr.c"),
                               str(SRC / "mg_smp_gate.c")],
             # ... and that build's reassembly wraps, in smp_bt's order.
@@ -188,7 +203,16 @@ def main():
         tests["test_setup_board"] = tests["test_setup"]
         # Forget's clear only sealed (CONFIG_MG_SESSION_SEALED_CLEAR, off by default).
         tests["test_sealed_clear"] = tests["test_vm_session"]
-        extra = {"test_smp_req_gen": ["-DCONFIG_MCUMGR_TRANSPORT_REASSEMBLY=1",
+        # The button in the app's input mode (prj.conf), and in Zephyr's
+        # default threaded mode, the input thread and its queue.
+        tests["test_button_threaded"] = tests["test_button"]
+        prj = (ZEPHYR / "prj.conf").read_text().splitlines()
+        input_mode = ["-DCONFIG_INPUT_MODE_SYNCHRONOUS=1"] if "CONFIG_INPUT_MODE_SYNCHRONOUS=y" in prj else []
+        extra = {"test_button": ["-DCONFIG_MG_UPDATE_KEY=1",  # the update key's path too
+                                 "-DCONFIG_INPUT_GPIO_KEYS=1"] + input_mode,  # sw0 a gpio-keys key
+                 "test_button_threaded": ["-DCONFIG_MG_UPDATE_KEY=1", "-DCONFIG_INPUT_GPIO_KEYS=1",
+                                          "-DMG_TEST_INPUT_THREAD=1"],
+                 "test_smp_req_gen": ["-DCONFIG_MCUMGR_TRANSPORT_REASSEMBLY=1",
                                       "-DCONFIG_MCUMGR_TRANSPORT_NETBUF_USER_DATA_SIZE=24",
                                       "-DCONFIG_MCUMGR_TRANSPORT_NETBUF_MIN_USER_DATA_SIZE=8"],
                  "test_vm_session": ["-DCONFIG_MG_VM_SESSION=1",

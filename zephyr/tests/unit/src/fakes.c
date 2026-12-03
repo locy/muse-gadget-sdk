@@ -15,6 +15,7 @@
  */
 
 #include "fakes.h"
+#include "mg_button.h"
 #include "mg_core.h"
 #include "mg_queue.h"
 
@@ -243,9 +244,18 @@ bool mg_board_press_take(bool real, bool injected_counts)
 	return false;
 }
 
-void mg_button_flush_injected(void)
+void mg_button_flush_injected(enum mg_button_prompt p)
 {
+	ARG_UNUSED(p);
 	fake_button_flushes++;
+}
+
+/* No LED tick or input stream here: a real press counts while a prompt shows
+ * only if the test gave it up evidence (a nonzero showing). */
+bool mg_button_press_counts(enum mg_button_prompt p, uint32_t up_show)
+{
+	ARG_UNUSED(p);
+	return up_show != 0;
 }
 
 void mg_transport_disconnect(void)

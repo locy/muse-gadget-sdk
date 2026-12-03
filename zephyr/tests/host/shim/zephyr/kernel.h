@@ -28,6 +28,10 @@
 
 #include <zephyr/sys/util.h>
 
+/* Zephyr's; Apple's clang predefines __weak for Objective-C. */
+#undef __weak
+#define __weak __attribute__((weak))
+
 typedef struct {
 	int64_t ms;
 } k_timeout_t;
@@ -51,6 +55,8 @@ struct k_work_q {
 	int unused;
 };
 
+/* A defined item joins the fake clock's list at its first schedule. */
+#define K_WORK_DELAYABLE_DEFINE(name, fn) struct k_work_delayable name = {.work = {.handler = (fn)}}
 void k_work_init_delayable(struct k_work_delayable *dw, k_work_handler_t handler);
 int k_work_reschedule(struct k_work_delayable *dw, k_timeout_t delay);
 int k_work_reschedule_for_queue(struct k_work_q *q, struct k_work_delayable *dw,
@@ -69,6 +75,9 @@ static inline void k_work_init(struct k_work *w, k_work_handler_t handler)
 }
 int k_work_submit_to_queue(struct k_work_q *q, struct k_work *w);
 extern int host_null_work_submits;
+/* While set, submitted items wait (a busy queue) until host_release_work(). */
+extern bool host_hold_work;
+void host_release_work(void);
 
 /* Message queues: a fixed ring of fixed-size messages. */
 struct k_msgq {
@@ -101,6 +110,66 @@ static inline atomic_val_t atomic_set(atomic_t *a, atomic_val_t v)
 static inline atomic_val_t atomic_inc(atomic_t *a)
 {
 	return (*a)++;
+}
+static inline atomic_val_t atomic_or(atomic_t *a, atomic_val_t v)
+{
+	atomic_val_t old = *a;
+
+	*a |= v;
+	return old;
+}
+static inline atomic_val_t atomic_and(atomic_t *a, atomic_val_t v)
+{
+	atomic_val_t old = *a;
+
+	*a &= v;
+	return old;
+}
+
+static inline bool atomic_cas(atomic_t *a, atomic_val_t old, atomic_val_t v)
+{
+	if (*a != old) {
+		return false;
+	}
+	*a = v;
+	return true;
+}
+
+/* Semaphores: a count, never waited on here. */
+struct k_sem {
+	unsigned int count, limit;
+};
+#define K_SEM_DEFINE(name, initial, max) struct k_sem name = {(initial), (max)}
+static inline int k_sem_take(struct k_sem *s, k_timeout_t t)
+{
+	(void)t;
+	if (s->count == 0) {
+		return -EAGAIN;
+	}
+	s->count--;
+	return 0;
+}
+static inline void k_sem_give(struct k_sem *s)
+{
+	if (s->count < s->limit) {
+		s->count++;
+	}
+}
+
+/* Spinlocks: single-threaded here. */
+struct k_spinlock {
+	int unused;
+};
+typedef int k_spinlock_key_t;
+static inline k_spinlock_key_t k_spin_lock(struct k_spinlock *l)
+{
+	(void)l;
+	return 0;
+}
+static inline void k_spin_unlock(struct k_spinlock *l, k_spinlock_key_t key)
+{
+	(void)l;
+	(void)key;
 }
 
 struct k_mutex {
