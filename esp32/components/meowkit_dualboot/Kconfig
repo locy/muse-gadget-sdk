@@ -10,4 +10,8 @@ menu "MeowKit dual-boot"
         int "Hold time (ms)"
         depends on MEOWKIT_DUALBOOT
         default 3000
+    config MEOWKIT_IR
+        bool "Muse commands for MeowKit's infrared (ir.learn/send/list/delete; TX GPIO7, RX GPIO5, signals on microSD)"
+        depends on MUSE_CJK_FONT_SD
+        default n
 endmenu

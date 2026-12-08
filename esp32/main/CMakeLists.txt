@@ -20,6 +20,7 @@ set(GADGET_SRCS
     "ble_central.c"
     "ble_client.c"
     "ble_commands.c"
+    "ir_commands.c"
     "ble_coex.c"
     "pipeline_bench.cpp"
     "ghash32.c"
@@ -63,6 +64,7 @@ if(CONFIG_GADGET_SDK_TOKEN_CONSOLE)
 endif()
 
 set(GADGET_REQUIRES
+    esp_driver_rmt   # MeowKit 紅外線（ir_commands.c）
     nvs_flash
     network_proxy
     muse_restart
