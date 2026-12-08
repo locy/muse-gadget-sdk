@@ -33,6 +33,9 @@
 #include <sys/stat.h>
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
+#include "muse_settings.h"
+#include "muse_ui.h"
+#include "muse_voice.h"
 
 /* Muse 的字幕／標籤以 LV_FONT_DECLARE(muse_font_cjk_16)（extern const）引用這個字型，
  * 並在第一次用到時「複製」整個 struct。這裡定義成可寫的，在 display_start 尾端
@@ -77,11 +80,11 @@ static const char *TAG = "board";
 #define I2S_DIN GPIO_NUM_3
 
 #define TALK_GPIO GPIO_NUM_6    /* A */
-#define UP_GPIO GPIO_NUM_12     /* 搖桿上 */
-#define DOWN_GPIO GPIO_NUM_18   /* 搖桿下（選單關著時也會打開選單） */
+#define UP_GPIO GPIO_NUM_12     /* 搖桿上：音量 +10% */
+#define DOWN_GPIO GPIO_NUM_18   /* 搖桿下：音量 -10% */
 #define LEFT_GPIO GPIO_NUM_17   /* 搖桿左 */
 #define RIGHT_GPIO GPIO_NUM_8   /* 搖桿右 */
-#define B_GPIO GPIO_NUM_4       /* B：短按＝選單／返回（aux）；長按 3 秒由 meowkit_dualboot 切回 FeralCat */
+#define B_GPIO GPIO_NUM_4       /* B：短按＝aux（觸控板子上是螢幕開關）；長按 3 秒由 meowkit_dualboot 切回 FeralCat */
 #define B_TAP_US 1000000        /* 放開前按住不到 1 秒才算短按 */
 #define FT6336_ADDR 0x38        /* 觸控 */
 
@@ -419,8 +422,16 @@ static void audio_power(bool on)
 static unsigned poll_buttons(void)
 {
     unsigned ev = muse_gpio_button_poll(&s_talk);
-    if (muse_gpio_button_poll(&s_up) & MUSE_BTN_TALK_PRESS) ev |= MUSE_BTN_UP;
-    if (muse_gpio_button_poll(&s_down) & MUSE_BTN_TALK_PRESS) ev |= MUSE_BTN_DOWN;
+    /* 觸控板子用觸控設定頁、沒有按鍵選單：搖桿上／下改成調音量（同 xiaozhi），每格 10% */
+    int step = (muse_gpio_button_poll(&s_up) & MUSE_BTN_TALK_PRESS ? 10 : 0)
+             - (muse_gpio_button_poll(&s_down) & MUSE_BTN_TALK_PRESS ? 10 : 0);
+    if (step) {
+        int v = muse_settings_volume() + step;
+        v = v < 0 ? 0 : v > 100 ? 100 : v;
+        muse_settings_set_volume(v);   /* 存 NVS 並通知 muse_audio 套用 */
+        muse_ui_show_volume_hint(v);
+        muse_voice_request_chirp();
+    }
     if (muse_gpio_button_poll(&s_left) & MUSE_BTN_TALK_PRESS) ev |= MUSE_BTN_LEFT;
     if (muse_gpio_button_poll(&s_right) & MUSE_BTN_TALK_PRESS) ev |= MUSE_BTN_RIGHT;
     unsigned b = muse_gpio_button_poll(&s_b);
@@ -530,6 +541,13 @@ static const muse_board_t s_board = {
     .power_off_battery_only = true,
     .battery_shutdown_mv = 3300,
 };
+
+/* 給 main/st25r3916.c（NFC，0x50）共用同一條 I2C bus；init 前回 NULL */
+i2c_master_bus_handle_t meowkit_i2c_bus(void);
+i2c_master_bus_handle_t meowkit_i2c_bus(void)
+{
+    return s_i2c;
+}
 
 const muse_board_t *muse_board_get(void)
 {

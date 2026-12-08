@@ -19,6 +19,9 @@
 #include "app.h"
 #include "esp_log.h"
 #include "sdkconfig.h"
+#if CONFIG_MEOWKIT_NFC
+#include "nfc_commands.h"
+#endif
 #if CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP
 #include "esp_psram.h"
 #endif
@@ -166,6 +169,9 @@ void app_main(void) {
     muse_glue_start();   /* the board's SAFE key watch first (muse_bootguard_entry_watch) */
 #else
     button_safe_entry_watch();   /* the Link button: the way into SAFE from the boot's start */
+#endif
+#if CONFIG_MEOWKIT_NFC
+    nfc_commands_start();   /* NFC worker：等板子 I2C 就緒後印 IC id */
 #endif
     muse_boot_mark("app_run");
     app_run();
