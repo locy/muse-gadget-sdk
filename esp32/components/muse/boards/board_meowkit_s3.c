@@ -29,6 +29,9 @@
 #include "driver/sdmmc_host.h"
 #include "esp_vfs_fat.h"
 #include "sdmmc_cmd.h"
+#include <stdio.h>
+#include <sys/stat.h>
+#include "esp_heap_caps.h"
 
 /* Muse 的字幕／標籤以 LV_FONT_DECLARE(muse_font_cjk_16)（extern const）引用這個字型，
  * 並在第一次用到時「複製」整個 struct。這裡定義成可寫的，在 display_start 尾端
@@ -39,12 +42,14 @@ lv_font_t muse_font_cjk_16;
 #define SD_CLK GPIO_NUM_47
 #define SD_CMD GPIO_NUM_48
 #define SD_D0 GPIO_NUM_21
-#define CJK_FONT_PATH "S:/muse/cjk16.bin"   /* LV_FS_STDIO：S: = /sdcard */
+/* 先找 Noto 20px 4bpp（平滑），沒有再用 Unifont 16px 點陣 */
+static const char *const s_cjk_paths[] = { "/sdcard/muse/noto20.bin", "/sdcard/muse/cjk16.bin" };
 #endif
 
 /* components/meowkit_lgfx（C++，WHOLE_ARCHIVE 連入） */
 esp_err_t meowkit_lgfx_new(esp_lcd_panel_handle_t *panel, esp_lcd_panel_io_handle_t *io);
 void meowkit_lgfx_sleep(bool sleep);
+void meowkit_lgfx_splash(const char *text);
 
 static const char *TAG = "board";
 
@@ -177,25 +182,49 @@ static esp_err_t sd_mount(void)
     return esp_vfs_fat_sdmmc_mount("/sdcard", &host, &slot, &mount, &card);
 }
 
-/* SD 上的 Unifont CJK 讀進 PSRAM；失敗就退回 unscii（中文顯示成方塊，但不會當） */
+/* 整檔讀進 PSRAM 再建字型（lv_binfont 逐塊讀 SD 要 14 秒，整檔讀約 1 秒）。
+ * 失敗就退回 unscii（中文顯示成方塊，但不會當）。 */
+static lv_font_t *cjk_font_read(const char *path)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        return NULL;
+    }
+    lv_font_t *font = NULL;
+    struct stat st;
+    uint8_t *buf = NULL;
+    if (fstat(fileno(fp), &st) == 0 && st.st_size > 0) {
+        buf = heap_caps_malloc(st.st_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+    if (buf && fread(buf, 1, st.st_size, fp) == (size_t)st.st_size
+        && esp_lv_adapter_lock(-1) == ESP_OK) {
+        font = lv_binfont_create_from_buffer(buf, st.st_size);   /* 會複製成自己的結構 */
+        esp_lv_adapter_unlock();
+    }
+    fclose(fp);
+    heap_caps_free(buf);
+    return font;
+}
+
 static void cjk_font_load(void)
 {
     esp_err_t err = sd_mount();
     lv_font_t *f = NULL;
+    const char *path = NULL;
     if (err == ESP_OK) {
-        if (esp_lv_adapter_lock(-1) == ESP_OK) {
-            f = lv_binfont_create(CJK_FONT_PATH);
-            esp_lv_adapter_unlock();
+        for (size_t i = 0; !f && i < sizeof(s_cjk_paths) / sizeof(s_cjk_paths[0]); i++) {
+            path = s_cjk_paths[i];
+            f = cjk_font_read(path);
         }
     } else {
         ESP_LOGW(TAG, "microSD mount failed: %s", esp_err_to_name(err));
     }
     if (f) {
         muse_font_cjk_16 = *f;
-        ESP_LOGI(TAG, "CJK font loaded from %s (line height %d)", CJK_FONT_PATH, (int)f->line_height);
+        ESP_LOGI(TAG, "CJK font loaded from %s (line height %d)", path, (int)f->line_height);
     } else {
         muse_font_cjk_16 = lv_font_unscii_16;
-        ESP_LOGW(TAG, "CJK font not loaded (%s); captions show CJK as boxes", CJK_FONT_PATH);
+        ESP_LOGW(TAG, "CJK font not loaded; captions show CJK as boxes");
     }
 }
 #endif
@@ -224,6 +253,10 @@ static lv_display_t *display_start(lv_indev_t **touch)
     if (meowkit_lgfx_new(&s_panel, &s_io) != ESP_OK) {
         return NULL;
     }
+    /* 一開機就亮螢幕給提示，LVGL 第一幀會蓋掉 */
+    meowkit_lgfx_splash("Muse starting...");
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 1023 * 80 / 100);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
 
     esp_lv_adapter_config_t adapter_cfg = ESP_LV_ADAPTER_DEFAULT_CONFIG();
     adapter_cfg.task_core_id = MUSE_UI_CORE;
@@ -231,6 +264,11 @@ static lv_display_t *display_start(lv_indev_t **touch)
     if (esp_lv_adapter_init(&adapter_cfg) != ESP_OK) {
         return NULL;
     }
+#if CONFIG_MUSE_CJK_FONT_SD
+    /* lv_init 之後、LVGL task 開始畫之前：字型要在 UI 建立前備妥，且不跟 LVGL 搶螢幕 */
+    meowkit_lgfx_splash("Loading font...");
+    cjk_font_load();
+#endif
     const esp_lv_adapter_display_config_t disp_cfg = {
         .panel = s_panel,
         .panel_io = s_io,
@@ -249,9 +287,6 @@ static lv_display_t *display_start(lv_indev_t **touch)
     if (!disp || esp_lv_adapter_start() != ESP_OK) {
         return NULL;
     }
-#if CONFIG_MUSE_CJK_FONT_SD
-    cjk_font_load();
-#endif
     return disp;
 }
 

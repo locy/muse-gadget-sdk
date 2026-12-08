@@ -46,9 +46,9 @@ CONFIG_MUSE_CJK_FONT=y
 
 # 切回 ota_0 時 esp_ota_set_boot_partition 會驗 FeralCat 簽章（未簽）而失敗；OTA 已關，不需要
 CONFIG_SECURE_SIGNED_APPS_NO_SECURE_BOOT=n
-# 中文字型放 microSD（/sdcard/muse/cjk16.bin），不佔 ota_1
+# 中文字型放 microSD（/sdcard/muse/noto20.bin 或 cjk16.bin），不佔 ota_1
 CONFIG_MUSE_CJK_FONT_SD=y
-CONFIG_LV_USE_FS_STDIO=y
-CONFIG_LV_FS_STDIO_LETTER=83
-CONFIG_LV_FS_STDIO_PATH="/sdcard"
+# 字型整檔讀進 PSRAM 後從記憶體建立（lv_binfont_create_from_buffer）
+CONFIG_LV_USE_FS_MEMFS=y
+CONFIG_LV_FS_MEMFS_LETTER=77
 CONFIG_LV_USE_FONT_PLACEHOLDER=y

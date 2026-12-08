@@ -19,6 +19,7 @@
 #include "muse_restart.h"
 #include "sdk_token_console.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -118,8 +119,94 @@ done:
     return true;
 }
 
+#if CONFIG_MUSE_CJK_FONT_SD
+/* MeowKit：經序列埠把檔案寫進 microSD（USB 只有序列埠，不是隨身碟）。
+ *   >sdopen=<相對路徑>           開 /sdcard/<路徑>.part
+ *   >sdput=<offset>:<base64>      依序寫入（offset 必須接續）
+ *   >sdclose=<size>:<crc32 hex>   大小與 CRC 都對才 rename 成正式檔名
+ * 回覆 @sd ok <bytes> 或 @sd error <原因>。只允許 [A-Za-z0-9_./-]，不得含 ".."。 */
+#include <errno.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include "esp_rom_crc.h"
+#include "mbedtls/base64.h"
+static FILE *s_sd_fp;
+static char s_sd_path[96];
+static size_t s_sd_len;
+static uint32_t s_sd_crc;
+
+static bool sd_reply(const char *fmt, unsigned long v) {
+    printf(fmt, v);
+    fflush(stdout);
+    return true;
+}
+
+static bool sd_path_ok(const char *rel) {
+    if (!rel[0] || strlen(rel) > 64 || strstr(rel, "..") || rel[0] == '/') return false;
+    for (const char *c = rel; *c; c++) {
+        if (!(isalnum((unsigned char)*c) || strchr("_./-", *c))) return false;
+    }
+    return true;
+}
+
+static bool sd_command(const char *line) {
+    if (!strncmp(line, "sdopen=", 7)) {
+        const char *rel = line + 7;
+        if (!sd_path_ok(rel)) return sd_reply("@sd error path%lu\n", 0);
+        if (s_sd_fp) fclose(s_sd_fp);
+        snprintf(s_sd_path, sizeof(s_sd_path), "/sdcard/%s", rel);
+        char dir[96];
+        strlcpy(dir, s_sd_path, sizeof(dir));
+        for (char *c = dir + 8; *c; c++) {   /* 逐層建目錄 */
+            if (*c == '/') { *c = 0; mkdir(dir, 0775); *c = '/'; }
+        }
+        char part[104];
+        snprintf(part, sizeof(part), "%s.part", s_sd_path);
+        s_sd_fp = fopen(part, "wb");
+        s_sd_len = 0;
+        s_sd_crc = 0;
+        return s_sd_fp ? sd_reply("@sd ok %lu\n", 0) : sd_reply("@sd error open %lu\n", (unsigned long)errno);
+    }
+    if (!strncmp(line, "sdput=", 6)) {
+        char *colon;
+        unsigned long off = strtoul(line + 6, &colon, 10);
+        if (!s_sd_fp || *colon != ':') return sd_reply("@sd error state%lu\n", 0);
+        if (off != s_sd_len) return sd_reply("@sd error offset %lu\n", (unsigned long)s_sd_len);
+        unsigned char buf[COMMAND_LINE_MAX];
+        size_t n = 0;
+        if (mbedtls_base64_decode(buf, sizeof(buf), &n, (const unsigned char *)colon + 1, strlen(colon + 1)) != 0)
+            return sd_reply("@sd error base64 %lu\n", (unsigned long)s_sd_len);
+        if (fwrite(buf, 1, n, s_sd_fp) != n) return sd_reply("@sd error write %lu\n", (unsigned long)errno);
+        s_sd_crc = esp_rom_crc32_le(s_sd_crc, buf, n);
+        s_sd_len += n;
+        return sd_reply("@sd ok %lu\n", (unsigned long)s_sd_len);
+    }
+    if (!strncmp(line, "sdclose=", 8)) {
+        char *colon;
+        unsigned long size = strtoul(line + 8, &colon, 10);
+        unsigned long crc = *colon == ':' ? strtoul(colon + 1, NULL, 16) : 0;
+        if (!s_sd_fp) return sd_reply("@sd error state%lu\n", 0);
+        bool ok = fclose(s_sd_fp) == 0;
+        s_sd_fp = NULL;
+        char part[104];
+        snprintf(part, sizeof(part), "%s.part", s_sd_path);
+        if (!ok || size != s_sd_len || crc != s_sd_crc) {
+            remove(part);
+            return sd_reply("@sd error verify %lu\n", (unsigned long)s_sd_crc);
+        }
+        remove(s_sd_path);   /* FAT 的 rename 不覆蓋 */
+        if (rename(part, s_sd_path) != 0) return sd_reply("@sd error rename %lu\n", (unsigned long)errno);
+        return sd_reply("@sd ok %lu\n", (unsigned long)s_sd_len);
+    }
+    return false;
+}
+#endif
+
 bool sdk_token_console_command(const char *line) {
     if (proxy_command(line)) return true;
+#if CONFIG_MUSE_CJK_FONT_SD
+    if (sd_command(line)) return true;
+#endif
     if (!strcmp(line, "version")) {
         // The web flasher reads the version back before it says Done.
         printf("@version %s\n", esp_app_get_description()->version);

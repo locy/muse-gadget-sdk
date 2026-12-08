@@ -122,6 +122,19 @@ extern "C" esp_err_t meowkit_lgfx_new(esp_lcd_panel_handle_t *panel, esp_lcd_pan
     return ESP_OK;
 }
 
+extern "C" void meowkit_lgfx_splash(const char *text)
+{
+    if (!s_ad) {
+        return;
+    }
+    auto &l = s_ad->lcd;
+    l.fillScreen(TFT_BLACK);
+    l.setTextColor(TFT_WHITE, TFT_BLACK);
+    l.setTextDatum(lgfx::middle_center);
+    l.setFont(&fonts::FreeSans12pt7b);
+    l.drawString(text, l.width() / 2, l.height() / 2);
+}
+
 extern "C" void meowkit_lgfx_sleep(bool sleep)
 {
     if (s_ad) {

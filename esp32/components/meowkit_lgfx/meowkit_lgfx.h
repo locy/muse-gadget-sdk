@@ -11,6 +11,8 @@ extern "C" {
  * 呼叫前 CS 必須已拉低、RST 已放開（PCA9557 處理）。 */
 esp_err_t meowkit_lgfx_new(esp_lcd_panel_handle_t *panel, esp_lcd_panel_io_handle_t *io);
 void meowkit_lgfx_sleep(bool sleep);
+/* LVGL 接手前的開機提示：黑底置中一行字（只有 ASCII） */
+void meowkit_lgfx_splash(const char *text);
 
 #ifdef __cplusplus
 }
