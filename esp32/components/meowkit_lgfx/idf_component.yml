@@ -1,0 +1,7 @@
+dependencies:
+  # MeowKit 螢幕：IDF esp_lcd_st7789 在這塊板背光亮但全黑，原廠／FeralCat／xiaozhi 都用 LovyanGFX
+  lovyan03/lovyangfx:
+    git: https://github.com/lovyan03/LovyanGFX.git
+    version: 1.3.1
+    rules:
+      - if: $CONFIG{MUSE_BOARD_MEOWKIT_S3} == True

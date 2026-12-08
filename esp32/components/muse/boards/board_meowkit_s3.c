@@ -1,0 +1,324 @@
+/*
+ * MeowKit-S3：ESP32-S3 N16R8，2.0" 320x240 ST7789（SPI，CS／RST 在 PCA9557 上），
+ * ES8311 喇叭（功放 NS4150B 由 PCA9557 IO3 開關）、ES7210 麥克風、AXP173 電源。
+ * 按鍵：A＝GPIO6（說話）、搖桿上 GPIO12／下 GPIO18（選單）；B＝GPIO4 由
+ * components/meowkit_dualboot 處理（長按切回 ota_0）。
+ *
+ * 腳位與初始化照 xiaozhi-esp32 main/boards/meowkit-s3（已在實機驗證），
+ * 版面照 board_vn_s3_183.c。螢幕走 LovyanGFX（components/meowkit_lgfx）：
+ * IDF 內建 esp_lcd_st7789 在這塊板背光亮但全黑。
+ * ponytail: 觸控（FT6336）、電量（AXP173 ADC）先不接，有需要再加。
+ */
+#include "driver/i2c_master.h"
+#include "driver/i2s_std.h"
+#include "driver/ledc.h"
+#include "esp_check.h"
+#include "esp_codec_dev_defaults.h"
+#include "esp_lcd_panel_io.h"
+#include "esp_lcd_panel_ops.h"
+#include "esp_log.h"
+#include "esp_lv_adapter.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+#include "muse_audio.h"
+#include "muse_board.h"
+#include "muse_mem.h"
+
+/* components/meowkit_lgfx（C++，WHOLE_ARCHIVE 連入） */
+esp_err_t meowkit_lgfx_new(esp_lcd_panel_handle_t *panel, esp_lcd_panel_io_handle_t *io);
+void meowkit_lgfx_sleep(bool sleep);
+
+static const char *TAG = "board";
+
+#define LCD_H_RES 320
+#define LCD_V_RES 240
+#define LCD_BL GPIO_NUM_42      /* 低電位亮 */
+#define DRAW_BUF_LINES 16
+
+#define I2C_SDA GPIO_NUM_1      /* AXP173、PCA9557、ES8311、ES7210、FT6336 */
+#define I2C_SCL GPIO_NUM_2
+#define AXP173_ADDR 0x34
+#define PCA9557_ADDR 0x19
+#define ES7210_ADDR 0x82        /* 8-bit 寫法，同 xiaozhi */
+
+#define IOEXP_LCD_RST 0
+#define IOEXP_LCD_CS 1          /* 低電位選取 */
+#define IOEXP_PA_EN 3           /* 高電位開功放 */
+#define IOEXP_TOUCH_RST 6
+
+#define I2S_MCLK GPIO_NUM_15
+#define I2S_BCLK GPIO_NUM_14
+#define I2S_WS GPIO_NUM_13
+#define I2S_DOUT GPIO_NUM_16
+#define I2S_DIN GPIO_NUM_3
+
+#define TALK_GPIO GPIO_NUM_6    /* A */
+#define MENU_GPIO GPIO_NUM_18   /* 搖桿下：開選單、往下 */
+#define UP_GPIO GPIO_NUM_12     /* 搖桿上：往上／返回 */
+
+static i2c_master_bus_handle_t s_i2c;
+static i2c_master_dev_handle_t s_axp, s_pca;
+static uint8_t s_pca_out;
+static esp_lcd_panel_io_handle_t s_io;
+static esp_lcd_panel_handle_t s_panel;
+static muse_gpio_button_t s_talk, s_menu, s_up;
+
+static esp_err_t reg_write(i2c_master_dev_handle_t dev, uint8_t reg, uint8_t val)
+{
+    const uint8_t buf[2] = { reg, val };
+    return i2c_master_transmit(dev, buf, sizeof(buf), 100);
+}
+
+static esp_err_t reg_read(i2c_master_dev_handle_t dev, uint8_t reg, uint8_t *val)
+{
+    return i2c_master_transmit_receive(dev, &reg, 1, val, 1, 100);
+}
+
+static esp_err_t pca_set(int bit, int level)
+{
+    s_pca_out = (s_pca_out & ~(1u << bit)) | ((level ? 1u : 0u) << bit);
+    return reg_write(s_pca, 0x01, s_pca_out);
+}
+
+static esp_err_t add_dev(uint8_t addr, i2c_master_dev_handle_t *out)
+{
+    const i2c_device_config_t cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = addr,
+        .scl_speed_hz = 400000,
+    };
+    return i2c_master_bus_add_device(s_i2c, &cfg, out);
+}
+
+/* AXP173：DCDC1／LDO2／LDO3／LDO4 供整板，要最先開。全設 3.3V。 */
+static esp_err_t axp173_init(void)
+{
+    ESP_RETURN_ON_ERROR(add_dev(AXP173_ADDR, &s_axp), TAG, "axp173");
+    uint8_t v;
+    ESP_RETURN_ON_ERROR(reg_read(s_axp, 0x26, &v), TAG, "axp173 read");
+    ESP_RETURN_ON_ERROR(reg_write(s_axp, 0x26, (v & 0x80) | 104), TAG, "DCDC1");
+    ESP_RETURN_ON_ERROR(reg_read(s_axp, 0x27, &v), TAG, "axp173 read");
+    ESP_RETURN_ON_ERROR(reg_write(s_axp, 0x27, (v & 0x80) | 104), TAG, "LDO4");
+    ESP_RETURN_ON_ERROR(reg_write(s_axp, 0x28, 0xFF), TAG, "LDO2/3");
+    ESP_RETURN_ON_ERROR(reg_read(s_axp, 0x12, &v), TAG, "axp173 read");
+    ESP_RETURN_ON_ERROR(reg_write(s_axp, 0x12, v | 0x0F), TAG, "power on");
+    vTaskDelay(pdMS_TO_TICKS(20));
+    return ESP_OK;
+}
+
+/* PCA9557：CS 高、RST 低、功放關 → 放開 RST → 等面板 → 選取 LCD */
+static esp_err_t pca9557_init(void)
+{
+    ESP_RETURN_ON_ERROR(add_dev(PCA9557_ADDR, &s_pca), TAG, "pca9557");
+    s_pca_out = 1u << IOEXP_LCD_CS;
+    ESP_RETURN_ON_ERROR(reg_write(s_pca, 0x01, s_pca_out), TAG, "pca out");
+    const uint8_t outputs = (1u << IOEXP_LCD_RST) | (1u << IOEXP_LCD_CS) | (1u << IOEXP_PA_EN) | (1u << IOEXP_TOUCH_RST);
+    ESP_RETURN_ON_ERROR(reg_write(s_pca, 0x03, (uint8_t)~outputs), TAG, "pca dir");
+    vTaskDelay(pdMS_TO_TICKS(20));
+    ESP_RETURN_ON_ERROR(pca_set(IOEXP_LCD_RST, 1), TAG, "lcd rst");
+    ESP_RETURN_ON_ERROR(pca_set(IOEXP_TOUCH_RST, 1), TAG, "touch rst");
+    vTaskDelay(pdMS_TO_TICKS(120));
+    return pca_set(IOEXP_LCD_CS, 0);
+}
+
+static esp_err_t init(void)
+{
+    const i2c_master_bus_config_t i2c_cfg = {
+        .i2c_port = I2C_NUM_0,
+        .sda_io_num = I2C_SDA,
+        .scl_io_num = I2C_SCL,
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .glitch_ignore_cnt = 7,
+        .flags.enable_internal_pullup = true,
+    };
+    ESP_RETURN_ON_ERROR(i2c_new_master_bus(&i2c_cfg, &s_i2c), TAG, "i2c");
+    ESP_RETURN_ON_ERROR(axp173_init(), TAG, "pmu");
+    ESP_RETURN_ON_ERROR(pca9557_init(), TAG, "io expander");
+    ESP_RETURN_ON_ERROR(muse_gpio_button_init(&s_talk, TALK_GPIO), TAG, "talk button");
+    ESP_RETURN_ON_ERROR(muse_gpio_button_init(&s_menu, MENU_GPIO), TAG, "menu button");
+    return muse_gpio_button_init(&s_up, UP_GPIO);
+}
+
+static lv_display_t *display_start(lv_indev_t **touch)
+{
+    (void)touch;
+    const ledc_timer_config_t bl_timer = {
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .duty_resolution = LEDC_TIMER_10_BIT,
+        .timer_num = LEDC_TIMER_0,
+        .freq_hz = 20000,
+        .clk_cfg = LEDC_AUTO_CLK,
+    };
+    const ledc_channel_config_t bl_ch = {
+        .gpio_num = LCD_BL,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel = LEDC_CHANNEL_0,
+        .timer_sel = LEDC_TIMER_0,
+        .duty = 0,
+        .flags.output_invert = 1,   /* 低電位亮：duty 0 = 暗 */
+    };
+    if (ledc_timer_config(&bl_timer) != ESP_OK || ledc_channel_config(&bl_ch) != ESP_OK) {
+        return NULL;
+    }
+    if (meowkit_lgfx_new(&s_panel, &s_io) != ESP_OK) {
+        return NULL;
+    }
+
+    esp_lv_adapter_config_t adapter_cfg = ESP_LV_ADAPTER_DEFAULT_CONFIG();
+    adapter_cfg.task_core_id = MUSE_UI_CORE;
+    adapter_cfg.task_priority = MUSE_UI_PRIORITY;
+    if (esp_lv_adapter_init(&adapter_cfg) != ESP_OK) {
+        return NULL;
+    }
+    const esp_lv_adapter_display_config_t disp_cfg = {
+        .panel = s_panel,
+        .panel_io = s_io,
+        .profile = {
+            .interface = ESP_LV_ADAPTER_PANEL_IF_OTHER,
+            .rotation = ESP_LV_ADAPTER_ROTATE_0,
+            .hor_res = LCD_H_RES,
+            .ver_res = LCD_V_RES,
+            .buffer_height = DRAW_BUF_LINES,
+            .use_psram = false,
+            .require_double_buffer = true,
+        },
+        .tear_avoid_mode = ESP_LV_ADAPTER_TEAR_AVOID_MODE_NONE,
+    };
+    lv_display_t *disp = esp_lv_adapter_register_display(&disp_cfg);
+    if (!disp || esp_lv_adapter_start() != ESP_OK) {
+        return NULL;
+    }
+    return disp;
+}
+
+static bool display_lock(int timeout_ms)
+{
+    return esp_lv_adapter_lock(timeout_ms) == ESP_OK;
+}
+
+static void set_brightness(int pct)
+{
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, pct * 1023 / 100);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+}
+
+static void panel_sleep(bool sleep)
+{
+    meowkit_lgfx_sleep(sleep);
+}
+
+/* ES8311 出、ES7210 入，同一組雙工 I2S，MCLK 在 GPIO15 */
+static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t *mic)
+{
+    i2s_chan_handle_t tx, rx;
+    i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+    chan_cfg.auto_clear = true;
+    ESP_RETURN_ON_ERROR(i2s_new_channel(&chan_cfg, &tx, &rx), TAG, "i2s channel");
+    const i2s_std_config_t std_cfg = {
+        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(MUSE_AUDIO_RATE),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
+        .gpio_cfg = {
+            .mclk = I2S_MCLK,
+            .bclk = I2S_BCLK,
+            .ws = I2S_WS,
+            .dout = I2S_DOUT,
+            .din = I2S_DIN,
+        },
+    };
+    ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(tx, &std_cfg), TAG, "i2s tx");
+    ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(rx, &std_cfg), TAG, "i2s rx");
+    ESP_RETURN_ON_ERROR(i2s_channel_enable(tx), TAG, "i2s tx on");
+    ESP_RETURN_ON_ERROR(i2s_channel_enable(rx), TAG, "i2s rx on");
+
+    audio_codec_i2s_cfg_t i2s_cfg = { .port = I2S_NUM_0, .rx_handle = rx, .tx_handle = tx };
+    const audio_codec_data_if_t *data_if = audio_codec_new_i2s_data(&i2s_cfg);
+    audio_codec_i2c_cfg_t dac_i2c = { .port = I2C_NUM_0, .addr = ES8311_CODEC_DEFAULT_ADDR, .bus_handle = s_i2c };
+    audio_codec_i2c_cfg_t adc_i2c = { .port = I2C_NUM_0, .addr = ES7210_ADDR, .bus_handle = s_i2c };
+    const audio_codec_ctrl_if_t *dac_ctrl = audio_codec_new_i2c_ctrl(&dac_i2c);
+    const audio_codec_ctrl_if_t *adc_ctrl = audio_codec_new_i2c_ctrl(&adc_i2c);
+    const audio_codec_gpio_if_t *gpio_if = audio_codec_new_gpio();
+    ESP_RETURN_ON_FALSE(data_if && dac_ctrl && adc_ctrl && gpio_if, ESP_ERR_NO_MEM, TAG, "codec interfaces");
+
+    es8311_codec_cfg_t dac_cfg = {
+        .ctrl_if = dac_ctrl,
+        .gpio_if = gpio_if,
+        .codec_mode = ESP_CODEC_DEV_WORK_MODE_DAC,
+        .pa_pin = -1,               /* 功放在 PCA9557，由 audio_power 開關 */
+        .use_mclk = true,
+        .hw_gain = { .pa_voltage = 5.0, .codec_dac_voltage = 3.3 },
+    };
+    const audio_codec_if_t *dac = es8311_codec_new(&dac_cfg);
+    ESP_RETURN_ON_FALSE(dac, ESP_FAIL, TAG, "ES8311 not responding");
+    es7210_codec_cfg_t adc_cfg = {
+        .ctrl_if = adc_ctrl,
+        .mic_selected = ES7210_SEL_MIC1 | ES7210_SEL_MIC2,
+    };
+    const audio_codec_if_t *adc = es7210_codec_new(&adc_cfg);
+    ESP_RETURN_ON_FALSE(adc, ESP_FAIL, TAG, "ES7210 not responding");
+
+    esp_codec_dev_cfg_t out_cfg = { .dev_type = ESP_CODEC_DEV_TYPE_OUT, .codec_if = dac, .data_if = data_if };
+    esp_codec_dev_cfg_t in_cfg = { .dev_type = ESP_CODEC_DEV_TYPE_IN, .codec_if = adc, .data_if = data_if };
+    *spk = esp_codec_dev_new(&out_cfg);
+    *mic = esp_codec_dev_new(&in_cfg);
+    return *spk && *mic ? ESP_OK : ESP_FAIL;
+}
+
+static void audio_power(bool on)
+{
+    if (pca_set(IOEXP_PA_EN, on) != ESP_OK) {
+        ESP_LOGW(TAG, "PA %s failed", on ? "on" : "off");
+    }
+}
+
+static unsigned poll_buttons(void)
+{
+    unsigned ev = muse_gpio_button_poll(&s_talk) | muse_gpio_button_poll(&s_menu) << 2;
+    if (muse_gpio_button_poll(&s_up) & MUSE_BTN_TALK_PRESS) {
+        ev |= MUSE_BTN_UP;
+    }
+    return ev;
+}
+
+/* SAFE 模式：背光關（低電位亮，所以拉高） */
+static void safe_display_off(void)
+{
+    muse_board_pin_hold(LCD_BL, 1);
+}
+
+static bool safe_key(void)
+{
+    return muse_gpio_safe_key(TALK_GPIO, true);
+}
+
+static const muse_board_t s_board = {
+    .name = "MeowKit-S3",
+    .width = LCD_H_RES,
+    .height = LCD_V_RES,
+    .round = false,
+    .touch = false,
+    .diagonal_in = 2.0f,
+    .talk_button = "A",
+    .aux_button = "joystick down",
+    .wake_button = "A",
+    .talk_hint = { LV_ALIGN_BOTTOM_LEFT, 8, -8 },
+    .aux_hint = { LV_ALIGN_BOTTOM_RIGHT, -8, -8 },
+    .frame_ms = 40,
+    .init = init,
+    .display_start = display_start,
+    .display_lock = display_lock,
+    .display_unlock = esp_lv_adapter_unlock,
+    .set_brightness = set_brightness,
+    .safe_display_off = safe_display_off,
+    .panel_sleep = panel_sleep,
+    .audio_init = audio_init,
+    .audio_power = audio_power,
+    .mic_slot = 0,
+    .poll_buttons = poll_buttons,
+    .safe_key = safe_key,
+};
+
+const muse_board_t *muse_board_get(void)
+{
+    return &s_board;
+}

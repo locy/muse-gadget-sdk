@@ -278,6 +278,9 @@ menu "Muse"
         config MUSE_BOARD_WAVESHARE_S3_LCD349
             bool "Waveshare ESP32-S3-Touch-LCD-3.49 V2 (172x640 touch LCD, ES8311 and ES7210)"
             depends on IDF_TARGET_ESP32S3
+        config MUSE_BOARD_MEOWKIT_S3
+            bool "MeowKit-S3 (2.0\" 320x240 ST7789 via LovyanGFX, ES8311 and ES7210, AXP173, PCA9557)"
+            depends on IDF_TARGET_ESP32S3
         config MUSE_BOARD_VN_S3_183
             bool "VN ESP32-S3 board (1.83\" 284x240 NV3023 LCD, ES8311 and ES7210)"
             depends on IDF_TARGET_ESP32S3
@@ -404,6 +407,7 @@ menu "Muse"
         default "waveshare_s3_lcd7" if MUSE_BOARD_WAVESHARE_S3_LCD7
         default "waveshare_s3_lcd128" if MUSE_BOARD_WAVESHARE_S3_LCD128
         default "waveshare_s3_lcd349" if MUSE_BOARD_WAVESHARE_S3_LCD349
+        default "meowkit_s3" if MUSE_BOARD_MEOWKIT_S3
         default "vn_s3_183" if MUSE_BOARD_VN_S3_183
         default "ai_passport" if MUSE_BOARD_AI_PASSPORT
         default "wxm_wg1200" if MUSE_BOARD_WXM_WG1200

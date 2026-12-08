@@ -57,9 +57,18 @@ static void back_key_task(void *arg)
     };
     ESP_ERROR_CHECK_WITHOUT_ABORT(gpio_config(&cfg));
     int held_ms = 0;
+    int last = -1;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(50));
-        held_ms = gpio_get_level(pin) == 0 ? held_ms + 50 : 0;  // 低電位 = 按下
+        // 每輪重設輸入＋上拉：腳位若被其他模組改走也能拿回來
+        gpio_input_enable(pin);
+        gpio_pullup_en(pin);
+        const int level = gpio_get_level(pin);
+        if (level != last) {
+            ESP_LOGI(TAG, "GPIO%d level=%d", pin, level);  // 診斷：B 鍵實際電位
+            last = level;
+        }
+        held_ms = level == 0 ? held_ms + 50 : 0;  // 低電位 = 按下
         if (held_ms >= CONFIG_MEOWKIT_BACK_HOLD_MS) {
             back_to_ota0();
             held_ms = 0;

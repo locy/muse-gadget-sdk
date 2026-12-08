@@ -1,0 +1,11 @@
+set(srcs "")
+set(reqs esp_lcd)
+if(CONFIG_MUSE_BOARD_MEOWKIT_S3)
+    set(srcs "meowkit_lgfx.cpp")
+    list(APPEND reqs lovyan03__lovyangfx)
+endif()
+idf_component_register(SRCS ${srcs} INCLUDE_DIRS "." PRIV_REQUIRES ${reqs} WHOLE_ARCHIVE)
+if(CONFIG_MUSE_BOARD_MEOWKIT_S3)
+    # LovyanGFX 標頭用了 VLA／alloca
+    target_compile_options(${COMPONENT_LIB} PRIVATE -Wno-vla -Wno-alloca -Wno-error)
+endif()
