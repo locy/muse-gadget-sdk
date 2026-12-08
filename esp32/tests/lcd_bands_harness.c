@@ -156,9 +156,11 @@ BaseType_t xTaskCreatePinnedToCore(void (*fn)(void *), const char *name, uint32_
 
 /* "late": the lost piece's done turns up inside piece_lost's settle window. */
 static int s_late_step, s_late_ready, s_late_out;
+int fake_te_level;
+static int64_t s_delay_extra_us;   /* "telate": the task resumes this late from each delay */
 void vTaskDelay(TickType_t ticks)
 {
-    fake_now_us += (int64_t)ticks * 1000;
+    fake_now_us += (int64_t)ticks * 1000 + s_delay_extra_us;
     if (s_late_step == 1 && s_settling) {
         int ready = s_flush_ready;
         s_late_step = 2;
@@ -300,10 +302,75 @@ static void setup(void)
     }
 }
 
+/* TE's edges at their own times up to now (a 16.8 ms refresh, high 600 us of it from s_te_next). */
+static int64_t s_te_next;
+static void te_catch_up(void)
+{
+    int64_t now = fake_now_us;
+    while (s_te_next + 600 <= now) {
+        fake_now_us = s_te_next, fake_te_level = 1, on_te(NULL);
+        fake_now_us = s_te_next + 600, fake_te_level = 0, on_te(NULL);
+        s_te_next += 16800;
+    }
+    fake_now_us = now;
+}
+
+/* TE's edges on the fake clock: n refreshes of `period` us, its high (blanking) 600 us each. */
+static void te_cycles(int n, int64_t period)
+{
+    for (int i = 0; i < n; i++) {
+        fake_te_level = 1;
+        on_te(NULL);
+        fake_now_us += 600;
+        fake_te_level = 0;
+        on_te(NULL);
+        fake_now_us += period - 600;
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *t = argc > 1 ? argv[1] : "";
     setup();
+    if (!strcmp(t, "tegap") || !strcmp(t, "telate")) {
+        muse_lcd_bands_set_te_phase(300, "host");
+        s_te_on = true;
+        te_cycles(4, 16800);
+        if (!strcmp(t, "tegap")) {
+            /* The panel slept 5 s: one edge after it, then a band. No wait across the gap's "period". */
+            fake_now_us += 5000000;
+            te_cycles(1, 16800);
+            int64_t t0 = fake_now_us;
+            bool ok = start_behind(0, 118, 5500, 466 * 118);
+            printf("gap ok=%d waited=%lld\n", ok, (long long)(fake_now_us - t0));
+            te_cycles(2, 16800);
+            t0 = fake_now_us;
+            ok = start_behind(0, 118, 5500, 466 * 118);
+            printf("fresh ok=%d waited=%lld\n", ok, (long long)(fake_now_us - t0));
+        } else {
+            /* The task resumes 14 ms late from each delay: never sent outside the window. */
+            s_delay_extra_us = 14000;
+            int bad = 0, sent = 0;
+            s_te_next = fake_now_us;
+            for (int i = 0; i < 40; i++) {
+                fake_now_us += 1300;
+                te_catch_up();
+                if (start_behind(0, 118, 5500, 466 * 118)) {
+                    int64_t fall, p, scan;
+                    te_now(&fall, &p, &scan);
+                    int64_t f = fall;
+                    while (f > fake_now_us) f -= p;
+                    while (f + p <= fake_now_us) f += p;
+                    int64_t behind = fake_now_us - f;
+                    sent++;
+                    bad += behind < 1753 || behind > 13777;
+                }
+            }
+            printf("late sent=%d bad=%d\n", sent, bad);
+        }
+        printf("--log--\n");
+        return 0;
+    }
     if (!strcmp(t, "normal")) {
         for (int i = 0; i < 3; i++) {
             lvgl_flush();

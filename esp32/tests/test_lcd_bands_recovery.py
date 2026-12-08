@@ -56,6 +56,19 @@ class LcdBandsRecoveryTest(unittest.TestCase):
         lines = {l.split()[0].split("=")[0]: fields(l) for l in out.splitlines() if l.strip()}
         return lines, log
 
+    def test_no_wait_across_a_gap_in_the_tearing_line(self):
+        # A panel that slept 5 s: the first edge after it is no period; nothing waits on it until TE is fresh again.
+        lines, _ = self.run_case("tegap")
+        self.assertEqual((lines["gap"]["ok"], lines["gap"]["waited"]), (0, 0))
+        self.assertEqual(lines["fresh"]["ok"], 1)
+        self.assertLess(lines["fresh"]["waited"], 16800)
+
+    def test_a_late_resume_never_sends_outside_the_window(self):
+        # The task resumes 14 ms late from each wait: a band goes only from inside its window, else the old hold.
+        lines, _ = self.run_case("telate")
+        self.assertGreater(lines["late"]["sent"], 0)
+        self.assertEqual(lines["late"]["bad"], 0)
+
     def test_bands_flush_and_lvgl_waits_on_a_semaphore(self):
         lines, log = self.run_case("normal")
         self.assertEqual(lines["band"]["wait"], 0)
