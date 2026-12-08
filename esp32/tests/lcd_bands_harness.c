@@ -193,9 +193,11 @@ esp_err_t esp_lcd_panel_io_tx_param(esp_lcd_panel_io_handle_t io, int cmd, const
     return ESP_OK;
 }
 
+static int64_t s_first_tx;   /* "vstart": when a write's first pixels went */
 esp_err_t esp_lcd_panel_io_tx_color(esp_lcd_panel_io_handle_t io, int cmd, const void *data, size_t n)
 {
     (void)io; (void)cmd; (void)data; (void)n;
+    if (!s_first_tx) s_first_tx = fake_now_us;
     wire_send();
     return ESP_OK;
 }
@@ -245,6 +247,16 @@ static int lvgl_flush(void)
     esp_err_t err = s_draw_cb(&s_fake_disp, NULL, 0, 0, W, ROWS, s_band, NULL);
     if (err != ESP_OK) {
         lv_display_flush_ready(&s_fake_disp);   /* the adapter, on a failed draw */
+    }
+    return err;
+}
+
+/* A band of n rows (one piece when n <= 32). */
+static int lvgl_flush_rows(int n)
+{
+    esp_err_t err = s_draw_cb(&s_fake_disp, NULL, 0, 0, W, n, s_band, NULL);
+    if (err != ESP_OK) {
+        lv_display_flush_ready(&s_fake_disp);
     }
     return err;
 }
@@ -332,6 +344,67 @@ int main(int argc, char **argv)
 {
     const char *t = argc > 1 ? argv[1] : "";
     setup();
+    if (!strcmp(t, "vstart")) {
+        /* A video frame whose first piece is ready far past its window waits for the next scan's (800 us behind it
+         * at its first row); one whose task resumes 14 ms late from each wait goes from inside a window or by the
+         * old hold, never at once outside it. */
+        muse_lcd_bands_set_te_phase(300, "host");
+        s_te_on = true;
+        s_te_next = fake_now_us;
+        fake_now_us += 3 * 16800;
+        te_catch_up();
+        int64_t f = s_te_next - 16800 + 300;   /* (the last scan's start: its fall, 600 after its rise, less the lead) */
+        fake_now_us = f + 10000;              /* 10 ms behind the scan at row 0 */
+        te_catch_up();
+        s_first_tx = 0;
+        frame_job_t j = { 0, 0, W, 466, 32, fill, NULL };
+        send_frame(&j);
+        wire_drain();
+        printf("vwait chased=%d behind_next=%lld\n", (int)s_frame_chased, (long long)(s_first_tx - (f + 16800)));
+        s_delay_extra_us = 14000;
+        int bad = 0;
+        for (int i = 0; i < 20; i++) {
+            fake_now_us += 1300;
+            te_catch_up();
+            s_first_tx = 0;
+            send_frame(&j);
+            wire_drain();
+            int64_t fall, p, scan;
+            te_now(&fall, &p, &scan);
+            int64_t g = fall;
+            while (g > s_first_tx) g -= p;
+            while (g + p <= s_first_tx) g += p;
+            int64_t b = s_first_tx - g;
+            bad += s_frame_chased && (b < 800 || b >= 3800);
+        }
+        printf("vlate bad=%d\n", bad);
+        printf("--log--\n");
+        return 0;
+    }
+    if (!strcmp(t, "stale")) {
+        /* LVGL gave band A up (its flush wait timed out) and queued B, one piece, while A's last piece was still on
+         * the wire: A's late done must not end B, and B is done only once its own piece is. */
+        lvgl_flush();
+        send_step();                 /* A's pieces out; its last still in flight */
+        int fr0 = s_flush_ready;
+        lvgl_flush_rows(20);         /* B */
+        int sent0 = s_pieces_sent;
+        send_step();                 /* B: A's last done first, then B's piece */
+        printf("stale1 busy=%d flush_ready=%d sent=%d\n", (int)s_band_busy, s_flush_ready - fr0, s_pieces_sent - sent0);
+        wire_drain();
+        printf("stale2 busy=%d flush_ready=%d\n", (int)s_band_busy, s_flush_ready - fr0);
+        /* Both queued, A given up before it was taken: A's buffer isn't read, B goes. */
+        lvgl_flush();
+        lvgl_flush_rows(20);
+        sent0 = s_pieces_sent;
+        send_step();
+        printf("stale3 sent=%d\n", s_pieces_sent - sent0);
+        send_step();
+        wire_drain();
+        printf("stale4 sent=%d busy=%d\n", s_pieces_sent - sent0, (int)s_band_busy);
+        printf("--log--\n");
+        return 0;
+    }
     if (!strcmp(t, "tegap") || !strcmp(t, "telate")) {
         muse_lcd_bands_set_te_phase(300, "host");
         s_te_on = true;

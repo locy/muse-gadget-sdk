@@ -146,14 +146,23 @@ const char *muse_call_phase_name(muse_call_phase_t phase)
 
 static void vstats_edge(void);
 
+/* (muse_lcd_bands.c's, on boards that send through it: the video writes timed against TE so far) */
+__attribute__((weak)) void muse_lcd_bands_video_met(uint32_t *frames, uint32_t *met, uint32_t *groups,
+                                                    uint32_t *groups_met)
+{
+    *frames = *met = *groups = *groups_met = 0;
+}
+
 static void set_phase(muse_call_phase_t phase)
 {
+    static uint32_t s_vm0[4];
     muse_call_phase_t was = call_phase();
     if (phase != was) {
         ESP_LOGI(TAG, "%s -> %s", muse_call_phase_name(was), muse_call_phase_name(phase));
         bool starts = (phase == MUSE_CALL_CONNECTING || phase == MUSE_CALL_LIVE) &&
                       (was == MUSE_CALL_NONE || was == MUSE_CALL_ASKED);
         if (starts) {
+            muse_lcd_bands_video_met(&s_vm0[0], &s_vm0[1], &s_vm0[2], &s_vm0[3]);
             s_close_gen = 0;         /* a new call: an older call's pending close is void */
             s_check_volume = true;   /* NVS writes: not here on the BLE worker */
             s_hinted = false;
@@ -169,6 +178,13 @@ static void set_phase(muse_call_phase_t phase)
                                                   : MUSE_VIDEO_CALL_CALLING);
 #endif
         if (phase == MUSE_CALL_NONE) {
+            uint32_t v[4];
+            muse_lcd_bands_video_met(&v[0], &v[1], &v[2], &v[3]);
+            if (v[0] != s_vm0[0] || v[2] != s_vm0[2]) {
+                ESP_LOGI(TAG, "the call's video on the panel: %u frames (met the scan %u), %u window groups (met %u)",
+                         (unsigned)(v[0] - s_vm0[0]), (unsigned)(v[1] - s_vm0[1]), (unsigned)(v[2] - s_vm0[2]),
+                         (unsigned)(v[3] - s_vm0[3]));
+            }
             muse_subs_call_end();   /* the subtitles go with the call */
             s_ended_us = now_us();   /* muse_call_ended_within() */
         }

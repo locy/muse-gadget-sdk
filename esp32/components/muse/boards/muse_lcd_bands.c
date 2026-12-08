@@ -185,15 +185,20 @@ static bool IRAM_ATTR on_chunk_sent(esp_lcd_panel_io_handle_t io, esp_lcd_panel_
  * queued. The give comes after, and only wakes wait_band; one LVGL didn't
  * wait for just makes wait_band look at s_band_busy again.
  */
-static void band_failed(void)
+static void band_failed(uint32_t gen)
 {
     portENTER_CRITICAL(&s_lock);
-    if (s_disp) {
-        lv_display_flush_ready(s_disp);
+    bool latest = gen == s_band_gen;   /* (a band LVGL gave up for a newer one ends nothing of that one) */
+    if (latest) {
+        if (s_disp) {
+            lv_display_flush_ready(s_disp);
+        }
+        s_band_busy = false;
     }
-    s_band_busy = false;
     portEXIT_CRITICAL(&s_lock);
-    xSemaphoreGive(s_band_done);
+    if (latest) {
+        xSemaphoreGive(s_band_done);
+    }
 }
 
 /*
@@ -236,7 +241,7 @@ static void piece_lost(const char *where, int held)
                  "up and redrawn (%u so far)", where, PIECE_WAIT_MS, out, (unsigned)free, owed, (unsigned)n);
     }
     if (s_band_out) {
-        band_failed();
+        band_failed(s_band_sending);
     }
 }
 
@@ -463,6 +468,48 @@ static bool start_behind(int y, int n, int64_t w, int64_t px)
 }
 
 /*
+ * A board with a measured phase: a video frame or window group of n rows from row y, about w us to write (0: not
+ * known yet), starts behind the scan at its first row, with its first piece ready: 800 us behind, or up to as late
+ * as still lets w +15 % end before the next scan reaches its last row (3 ms at most); else 800 behind the next
+ * scan. The window is checked again after any wait, and each piece waits, if it must, until the scan has passed its
+ * last row. A write faster than the scan is held to its pace and never catches it; one slower (a call's frames,
+ * ~27 ms on the StopWatch), started that soon, ends before the next scan reaches its rows. False: no TE (the write
+ * goes as before).
+ */
+#define CHASE_BEHIND_US 800
+#define CHASE_SPAN_US 3000
+#define CHASE_PIECE_US 200
+static bool s_frame_chased;   /* the last video frame started by chase_start (the host tests) */
+static bool chase_start(te_stats_t *st, int y, int n, int64_t w, int64_t *f_out, int64_t *scan_out)
+{
+    bool waited = false;
+    for (int tries = 0; tries < 3; tries++) {
+        int64_t fall, p, scan;
+        if (!s_te_glass || !te_now(&fall, &p, &scan) || p <= 0) return false;
+        int64_t ry = scan * y / s_rows, now = esp_timer_get_time(), f = fall;
+        int64_t span = w > 0 ? p + scan * n / s_rows - w * 115 / 100 - TE_MARGIN_US - CHASE_BEHIND_US : CHASE_SPAN_US;
+        span = span < 200 ? 200 : span > CHASE_SPAN_US ? CHASE_SPAN_US : span;
+        while (f + ry > now) f -= p;
+        while (f + p + ry <= now) f += p;
+        int64_t behind = now - (f + ry);
+        if (behind >= CHASE_BEHIND_US && behind < CHASE_BEHIND_US + span) {
+            *f_out = f, *scan_out = scan;
+            st->held += waited;
+            return true;
+        }
+        wait_until_us(behind < CHASE_BEHIND_US ? f + ry + CHASE_BEHIND_US : f + p + ry + CHASE_BEHIND_US);
+        waited = true;
+    }
+    return false;
+}
+
+static void chase_piece(int64_t f, int64_t scan, int y_end)
+{
+    int64_t at = f + scan * y_end / s_rows + CHASE_PIECE_US;
+    if (esp_timer_get_time() < at) wait_until_us(at);
+}
+
+/*
  * Before a write of rows [y1, y2) expected to take w, give or take
  * spread percent: waits for the first moment it would stay clear of every
  * scan (now, usually; looked for in half-millisecond steps over two
@@ -583,6 +630,15 @@ static void te_band(int y1, int y2, size_t bytes)
 static void send_band_pieces(const band_t *b, int *k);
 static void send_band(const band_t *b, int *k)
 {
+    /* The band before's pieces all back first: a late last piece of one LVGL gave up never counts against this
+     * one. And one LVGL gave up for a newer band (its buffer drawn into again) isn't read at all. */
+    if (!wire_idle(0)) {
+        band_failed(b->gen);
+        return;
+    }
+    if (b->gen != s_band_gen) {
+        return;
+    }
     s_band_out = true;   /* a lost piece fails this band (piece_lost) */
     s_band_sending = b->gen;
     send_band_pieces(b, k);
@@ -605,6 +661,10 @@ static void send_band_pieces(const band_t *b, int *k)
         if (!take_chunk("a band's piece", 0)) {
             return;
         }
+        if (b->gen != s_band_gen) {   /* (given up by LVGL meanwhile: the rest of its buffer isn't this band's) */
+            xSemaphoreGive(s_chunk_free);
+            return;
+        }
         memcpy(s_chunk[*k], b->data + (size_t)(y - b->y1) * row, h * row);
         if (!wire_idle(1)) {
             return;
@@ -614,7 +674,7 @@ static void send_band_pieces(const band_t *b, int *k)
         if (err != ESP_OK) {
             xSemaphoreGive(s_chunk_free);
             if (chunk_done()) {
-                band_failed();
+                band_failed(b->gen);
             }
         }
         *k ^= 1;
@@ -756,7 +816,9 @@ static void send_frame(void *arg)
      * 1.75C): it stays clear started within a few ms of a scan's start. */
     static int64_t avg;
     int64_t t_hold = esp_timer_get_time();
-    if (s_te_on && avg) {
+    int64_t c_f = 0, c_scan = 0;
+    bool chase = s_te_on && s_te_glass;   /* (its start: with its first piece ready, below) */
+    if (s_te_on && avg && !chase) {
         te_hold(&s_te_video, j->y1, j->y2, avg, 3);   /* steady: the same size each time */
     }
     int64_t fall = 0, p = 0, scan = 0;
@@ -791,6 +853,20 @@ static void send_frame(void *arg)
 #endif
         if (!wire_idle(1)) {
             return;
+        }
+        if (chase && y == j->y1) {
+            /* (b7b04da9's ~70 s StopWatch call, 12/08 13:31: 58 of 1001 frames met the scan: started up to 3.8 ms
+             * behind, then the first piece's fill (the YUV conversion) before it went: a 27 ms frame from there
+             * meets the next scan near the bottom. Now from its first piece, the latest start from its own time.) */
+            chase = chase_start(&s_te_video, j->y1, j->y2 - j->y1, avg, &c_f, &c_scan);
+            if (!chase && avg) {
+                te_hold(&s_te_video, j->y1, j->y2, avg, 3);   /* (no window found: the old hold, never at once) */
+            }
+            s_frame_chased = chase;
+            t_start = esp_timer_get_time();
+        }
+        if (chase) {
+            chase_piece(c_f, c_scan, y + h);
         }
         if (esp_lcd_panel_io_tx_color(s_io, QSPI_PIXELS(y == j->y1 ? 0x2C : 0x3C), s_chunk[k], (size_t)h * row) !=
             ESP_OK) {
@@ -937,7 +1013,8 @@ static void send_windows(void *arg)
     bool ring = muse_mic_ring_on();   /* one look for the whole picture, as a frame takes */
     int k = 0, first = 0, last = -1, m = 0;   /* the group: windows [first, last], m of them */
     int64_t g_fall = 0, g_p = 0, g_scan = 0, g_raw = 0;
-    bool g_timed = false, ok = true;
+    bool g_timed = false, ok = true, g_chase = false;
+    int64_t g_cf = 0, g_cscan = 0;
     for (int i = 0; ok && i < j->n; i++) {
         const muse_board_win_t *w = &j->win[i];
         if (w->w <= 0 || w->h <= 0) {
@@ -990,12 +1067,16 @@ static void send_windows(void *arg)
                 }
                 s_gr[m] = j->y0 + j->win[last].y + j->win[last].h;
                 s_go[m] = g_raw * s_win_ratio / 256;
-                if (s_te_on && s_ns_per_kb) {
-                    int64_t h0 = esp_timer_get_time();
+                int64_t h0 = esp_timer_get_time();
+                g_chase = s_te_on && chase_start(&s_te_win, s_gr[0], s_gr[m] - s_gr[0], s_go[m], &g_cf, &g_cscan);
+                if (s_te_on && s_ns_per_kb && !g_chase) {
                     te_hold_path(&s_te_win, s_gr, s_go, m, 15);
-                    hold_us += esp_timer_get_time() - h0;
                 }
+                hold_us += esp_timer_get_time() - h0;
                 g_timed = te_now(&g_fall, &g_p, &g_scan);
+            }
+            if (g_chase) {
+                chase_piece(g_cf, g_cscan, py + y + h);
             }
             if (y == 0) {
                 s_gt[i - first] = esp_timer_get_time();   /* (its top row goes with its first piece) */
@@ -1082,6 +1163,16 @@ static void IRAM_ATTR on_te(void *arg)
         }
         s_te_fall = t;
     }
+}
+
+void muse_lcd_bands_video_met(uint32_t *frames, uint32_t *met, uint32_t *groups, uint32_t *groups_met)
+{
+    *frames = s_te_video.n, *met = s_te_video.torn;
+#if CONFIG_MUSE_VIDEO
+    *groups = s_te_win.n, *groups_met = s_te_win.torn;
+#else
+    *groups = *groups_met = 0;
+#endif
 }
 
 void muse_lcd_bands_set_te(int gpio)

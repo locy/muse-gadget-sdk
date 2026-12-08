@@ -69,6 +69,24 @@ class LcdBandsRecoveryTest(unittest.TestCase):
         self.assertGreater(lines["late"]["sent"], 0)
         self.assertEqual(lines["late"]["bad"], 0)
 
+    def test_a_video_frame_waits_for_a_window_and_rechecks_it(self):
+        # Ready 10 ms behind the scan (past its window): it waits for the next scan's, 800 us behind; with every
+        # wait resuming 14 ms late, a frame goes from inside a window or by the old hold, never outside one.
+        lines, _ = self.run_case("vstart")
+        self.assertEqual(lines["vwait"]["chased"], 1)
+        self.assertGreaterEqual(lines["vwait"]["behind_next"], 800)
+        self.assertLess(lines["vwait"]["behind_next"], 3800)
+        self.assertEqual(lines["vlate"]["bad"], 0)
+
+    def test_a_band_lvgl_gave_up_never_ends_or_reads_into_the_next(self):
+        # A's last piece still on the wire when LVGL, its flush wait timed out, queues B (one piece): A's late done
+        # doesn't end B; B ends with its own piece. A given up before it was taken isn't read at all.
+        lines, _ = self.run_case("stale")
+        self.assertEqual((lines["stale1"]["busy"], lines["stale1"]["flush_ready"], lines["stale1"]["sent"]), (1, 0, 1))
+        self.assertEqual((lines["stale2"]["busy"], lines["stale2"]["flush_ready"]), (0, 1))
+        self.assertEqual(lines["stale3"]["sent"], 0)
+        self.assertEqual((lines["stale4"]["sent"], lines["stale4"]["busy"]), (1, 0))
+
     def test_bands_flush_and_lvgl_waits_on_a_semaphore(self):
         lines, log = self.run_case("normal")
         self.assertEqual(lines["band"]["wait"], 0)
