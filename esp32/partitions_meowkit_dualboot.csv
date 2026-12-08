@@ -1,0 +1,11 @@
+# MeowKit-S3 雙開機分割表（與 meowkit-s3-firmware/partitions_dualboot.csv 相同），
+# 只在 assets 與 coredump 之間的 64 KB 空隙加 muse_nvs。
+# ota_0 = FeralCat（不動）、ota_1 = Muse（取代 xiaozhi）、nvs = 另外兩套韌體共用（Muse 不碰）
+# Name,   Type, SubType,  Offset,   Size,
+nvs,      data, nvs,      0x9000,   0x5000,
+otadata,  data, ota,      0xe000,   0x2000,
+ota_0,    app,  ota_0,    0x20000,  0x780000,
+ota_1,    app,  ota_1,    0x7A0000, 0x300000,
+assets,   data, spiffs,   0xAA0000, 0x540000,
+muse_nvs, data, nvs,      0xFE0000, 0x10000,
+coredump, data, coredump, 0xFF0000, 0x10000,

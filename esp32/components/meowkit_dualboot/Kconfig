@@ -1,0 +1,13 @@
+menu "MeowKit dual-boot"
+    config MEOWKIT_DUALBOOT
+        bool "MeowKit-S3 dual-boot: isolate NVS in muse_nvs, B key returns to ota_0"
+        default n
+    config MEOWKIT_BACK_GPIO
+        int "Hold-to-return button GPIO"
+        depends on MEOWKIT_DUALBOOT
+        default 4
+    config MEOWKIT_BACK_HOLD_MS
+        int "Hold time (ms)"
+        depends on MEOWKIT_DUALBOOT
+        default 3000
+endmenu

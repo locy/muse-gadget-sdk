@@ -1,0 +1,24 @@
+# MeowKit-S3（ESP32-S3 N16R8）Link 版：無 UI，裝進雙開機的 ota_1。
+# 疊在 sdkconfig.defaults 與 devices/sdkconfig.espressif-s3-devkitc-1 之後。
+CONFIG_MUSE_DEVICE_MODEL_ID="muse-gadget-meowkit-s3"
+CONFIG_MUSE_DEVICE_MODEL_NAME="MeowKit-S3 (N16R8)"
+CONFIG_HOMEHUB_BLE_NAME_SUFFIX="-MeowKit"
+# A 鍵：配對確認／按住 5 秒重設；B 鍵（GPIO4）長按 3 秒切回 ota_0 由 meowkit_dualboot 處理
+CONFIG_HOMEHUB_BUTTON_GPIO=6
+# MeowKit 沒有 GPIO38 LED，驅動空腳無害；狀態看序列埠 log
+CONFIG_HOMEHUB_LED_STRIP_GPIO=38
+
+# 雙開機：表在 0x8000（與既有 bootloader 一致），只燒 app 到 ota_1
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_meowkit_dualboot.csv"
+CONFIG_PARTITION_TABLE_OFFSET=0x8000
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=n
+# 從 ota_1 OTA 會寫進 ota_0 蓋掉 FeralCat
+CONFIG_HOMEHUB_OTA_ENABLED=n
+# 不開放 Muse 雲端存取家中 LAN
+CONFIG_HOMEHUB_TUNNEL=n
+# 開了會燒 eFuse（不可逆）
+CONFIG_HOMEHUB_NVS_ENCRYPTION=n
+
+CONFIG_MEOWKIT_DUALBOOT=y
