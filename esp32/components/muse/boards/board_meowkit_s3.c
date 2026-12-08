@@ -25,6 +25,23 @@
 #include "muse_board.h"
 #include "muse_mem.h"
 
+#if CONFIG_MUSE_CJK_FONT_SD
+#include "driver/sdmmc_host.h"
+#include "esp_vfs_fat.h"
+#include "sdmmc_cmd.h"
+
+/* Muse 的字幕／標籤以 LV_FONT_DECLARE(muse_font_cjk_16)（extern const）引用這個字型，
+ * 並在第一次用到時「複製」整個 struct。這裡定義成可寫的，在 display_start 尾端
+ * （LVGL 已 init、UI 尚未建）從 SD 填進來。
+ * ponytail: const／非 const 宣告不一致是刻意的：其他 TU 只透過 extern 讀，不會被常數折疊。 */
+lv_font_t muse_font_cjk_16;
+
+#define SD_CLK GPIO_NUM_47
+#define SD_CMD GPIO_NUM_48
+#define SD_D0 GPIO_NUM_21
+#define CJK_FONT_PATH "S:/muse/cjk16.bin"   /* LV_FS_STDIO：S: = /sdcard */
+#endif
+
 /* components/meowkit_lgfx（C++，WHOLE_ARCHIVE 連入） */
 esp_err_t meowkit_lgfx_new(esp_lcd_panel_handle_t *panel, esp_lcd_panel_io_handle_t *io);
 void meowkit_lgfx_sleep(bool sleep);
@@ -140,6 +157,49 @@ static esp_err_t init(void)
     return muse_gpio_button_init(&s_up, UP_GPIO);
 }
 
+#if CONFIG_MUSE_CJK_FONT_SD
+static esp_err_t sd_mount(void)
+{
+    sdmmc_host_t host = SDMMC_HOST_DEFAULT();
+    host.max_freq_khz = SDMMC_FREQ_DEFAULT;
+    sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
+    slot.width = 1;
+    slot.clk = SD_CLK;
+    slot.cmd = SD_CMD;
+    slot.d0 = SD_D0;
+    slot.flags |= SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
+    const esp_vfs_fat_sdmmc_mount_config_t mount = {
+        .format_if_mount_failed = false,   /* 絕不格式化使用者的卡 */
+        .max_files = 4,
+        .allocation_unit_size = 16 * 1024,
+    };
+    sdmmc_card_t *card;
+    return esp_vfs_fat_sdmmc_mount("/sdcard", &host, &slot, &mount, &card);
+}
+
+/* SD 上的 Unifont CJK 讀進 PSRAM；失敗就退回 unscii（中文顯示成方塊，但不會當） */
+static void cjk_font_load(void)
+{
+    esp_err_t err = sd_mount();
+    lv_font_t *f = NULL;
+    if (err == ESP_OK) {
+        if (esp_lv_adapter_lock(-1) == ESP_OK) {
+            f = lv_binfont_create(CJK_FONT_PATH);
+            esp_lv_adapter_unlock();
+        }
+    } else {
+        ESP_LOGW(TAG, "microSD mount failed: %s", esp_err_to_name(err));
+    }
+    if (f) {
+        muse_font_cjk_16 = *f;
+        ESP_LOGI(TAG, "CJK font loaded from %s (line height %d)", CJK_FONT_PATH, (int)f->line_height);
+    } else {
+        muse_font_cjk_16 = lv_font_unscii_16;
+        ESP_LOGW(TAG, "CJK font not loaded (%s); captions show CJK as boxes", CJK_FONT_PATH);
+    }
+}
+#endif
+
 static lv_display_t *display_start(lv_indev_t **touch)
 {
     (void)touch;
@@ -189,6 +249,9 @@ static lv_display_t *display_start(lv_indev_t **touch)
     if (!disp || esp_lv_adapter_start() != ESP_OK) {
         return NULL;
     }
+#if CONFIG_MUSE_CJK_FONT_SD
+    cjk_font_load();
+#endif
     return disp;
 }
 

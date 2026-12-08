@@ -28,3 +28,6 @@ CONFIG_ESP_PHY_INIT_DATA_IN_PARTITION=n
 
 # 配對後藍牙常駐，Muse 才拿得到 ble.* 指令（scan/connect/read/write）
 CONFIG_HOMEHUB_BLE_PERSISTENT=y
+
+# 切回 ota_0 時 esp_ota_set_boot_partition 會驗 FeralCat 簽章（未簽）而失敗；OTA 已關，不需要
+CONFIG_SECURE_SIGNED_APPS_NO_SECURE_BOOT=n

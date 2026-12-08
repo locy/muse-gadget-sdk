@@ -83,7 +83,7 @@ static void start_back_key_once(void)
         return;
     }
     started = true;
-    if (xTaskCreate(back_key_task, "meowkit_back", 2560, NULL, 2, NULL) != pdPASS) {
+    if (xTaskCreate(back_key_task, "meowkit_back", 4096, NULL, 2, NULL) != pdPASS) {
         ESP_LOGE(TAG, "back key task create failed");
         return;
     }

@@ -129,7 +129,7 @@ if(CONFIG_MUSE_ENABLED)
     list(APPEND srcs "muse_chat_text.c")
     if(CONFIG_MUSE_CJK_FONT_NOTO)
         list(APPEND srcs "fonts/muse_font_cjk_noto_16.c")   # captions' CJK fallback
-    elseif(CONFIG_MUSE_CJK_FONT)
+    elseif(CONFIG_MUSE_CJK_FONT AND NOT CONFIG_MUSE_CJK_FONT_SD)
         list(APPEND srcs "fonts/muse_font_cjk_16.c")
     endif()
     if(CONFIG_MUSE_LATIN_FONT)
@@ -393,7 +393,9 @@ set(muse_priv_requires
     esp_driver_pcnt efuse bootloader_support app_update esp_partition esp_mm
     # The Sticky's microSD (CONFIG_MUSE_STICKY_SD). Requirements are resolved
     # before Kconfig values exist, so these can't depend on it; only the code does.
-    fatfs esp_driver_sdspi sdmmc)
+    fatfs esp_driver_sdspi sdmmc
+    # MeowKit 的 microSD（SDMMC 1-bit，CONFIG_MUSE_CJK_FONT_SD）
+    esp_driver_sdmmc)
 # The ESP-VoCat's capacitive pad peripheral exists on ESP32-S3.
 if(IDF_TARGET STREQUAL "esp32s3")
     list(APPEND muse_priv_requires esp_driver_touch_sens)

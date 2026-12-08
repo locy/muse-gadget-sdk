@@ -533,6 +533,16 @@ menu "Muse"
             high. devices/sdkconfig.muse-esp-mosaico-camera turns it on with
             the sensors' settings.
 
+    config MUSE_CJK_FONT_SD
+        bool "Load the CJK caption font from microSD instead of flash"
+        depends on MUSE_CJK_FONT && MUSE_BOARD_MEOWKIT_S3
+        default n
+        help
+            The board mounts microSD and loads /sdcard/muse/cjk16.bin
+            (lv_font_conv --format bin of the same Unifont ranges, see
+            tools/muse/gen_cjk_font_bin.sh) into PSRAM as muse_font_cjk_16,
+            saving its ~1.2 MB of flash. No card or file: CJK shows as boxes.
+
     config MUSE_CJK_FONT
         bool "Show Chinese, Japanese and Korean in captions"
         depends on MUSE_ENABLED
