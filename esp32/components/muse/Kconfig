@@ -533,7 +533,19 @@ menu "Muse"
             high. devices/sdkconfig.muse-esp-mosaico-camera turns it on with
             the sensors' settings.
 
-    config MUSE_CJK_FONT_SD
+    config MEOWKIT_TTS
+    bool "MeowKit: speak replies through a self-hosted TTS (tools/meowkit-tts)"
+    depends on MUSE_BOARD_MEOWKIT_S3 && MUSE_HATCH
+    default n
+
+config MEOWKIT_TTS_URL
+    string "TTS endpoint (POST text, MP3 back), e.g. http://<server>:8005/tts"
+    depends on MEOWKIT_TTS
+    default ""
+    help
+        Put the real address in a local, untracked sdkconfig file.
+
+config MUSE_CJK_FONT_SD
         bool "Load the CJK caption font from microSD instead of flash"
         depends on MUSE_CJK_FONT && MUSE_BOARD_MEOWKIT_S3
         default n

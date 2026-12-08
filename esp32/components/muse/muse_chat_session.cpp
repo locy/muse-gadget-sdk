@@ -106,6 +106,7 @@ extern "C" {
 #include <xplat/noise/core/InitiatorHandshake.h>
 #include <xplat/noise/core/PsaCryptoBackend.h>
 #include <xplat/noise/core/ServiceCodec.h>
+#include "meowkit_tts.h"
 
 using namespace musegadgets::noise::core;
 
@@ -210,6 +211,9 @@ struct ev_t {
 static QueueHandle_t s_cmds, s_events;
 static StreamBufferHandle_t s_in, s_out;
 static std::atomic<uint32_t> s_gen{0};
+#if CONFIG_MEOWKIT_TTS
+static bool s_http_tts;   /* 這個 turn 的語音來自 meowkit_tts */
+#endif
 static std::atomic<bool> s_resting{false};
 
 /* ---- Connection ---- */
@@ -1372,6 +1376,12 @@ static void turn_finish(void)
     s_turn.tts_msg = -1;
     s_turn.silent = false;
     s_turn.mp3_len = 0;
+#if CONFIG_MEOWKIT_TTS
+    if (s_http_tts) {
+        meowkit_tts_cancel();
+        s_http_tts = false;
+    }
+#endif
 #if CONFIG_MUSE_PHOTO_NOTES
     free(s_turn.photo);   /* never sent: the note was cancelled, failed or replaced */
     s_turn.photo = nullptr;
@@ -2624,6 +2634,25 @@ static void start_tts(void)
          * end. decode() plays it at the speaker's volume, captions following,
          * and finishes the message once it's drained.
          */
+#if CONFIG_MEOWKIT_TTS
+        /* MeowKit：文字送自架 TTS，MP3 由 http_tts_pump() 餵進 tts_data()，decode() 播放 */
+        if (s_turn.texts && meowkit_tts_start(s_turn.texts + i * TEXT_MAX)) {
+            m.pcm_start = s_turn.pcm_out;
+            m.pcm_frames = 0;
+            m.tts = TTS_ACTIVE;
+            s_turn.tts_msg = i;
+            s_turn.silent = false;
+            s_turn.mp3_len = 0;
+            s_turn.mp3_ended = false;
+            s_turn.kbps = 0;
+            s_turn.down_rate = 0;
+            mp3dec_init(&s_turn.dec);
+            s_http_tts = true;
+            ESP_LOGI(TAG, "speaking message %s (%u chars)", m.id, (unsigned)m.len);
+            show_reply_start(m);
+            return;
+        }
+#endif
         m.pcm_start = s_turn.pcm_out;
         /* Paced to the text kept: a reply longer than CAPTION_TEXT shows what
          * was kept at reading pace, not stretched over the whole reply's time
@@ -2649,6 +2678,45 @@ static void start_tts(void)
         return;
     }
 }
+
+static void tts_data(const uint8_t *data, size_t len);
+
+#if CONFIG_MEOWKIT_TTS
+/* 把 TTS 下載到的 MP3 搬進 s_turn.mp3（session task 上）。失敗且還沒出聲：改回照閱讀速度顯示文字。 */
+static void http_tts_pump(void)
+{
+    if (!s_http_tts || s_turn.tts_msg < 0 || s_turn.silent || s_turn.mp3_ended) {
+        return;
+    }
+    static uint8_t buf[2048];
+    while (MP3_BUF - s_turn.mp3_len >= sizeof(buf)) {
+        meowkit_tts_state_t st;
+        size_t n = meowkit_tts_read(buf, sizeof(buf), &st);
+        if (n) {
+            tts_data(buf, n);
+        }
+        if (st == MEOWKIT_TTS_ENDED) {
+            s_turn.mp3_ended = true;
+            return;
+        }
+        if (st == MEOWKIT_TTS_FAILED) {
+            msg_t &m = s_turn.msgs[s_turn.tts_msg];
+            if (!s_turn.mp3_len && s_turn.pcm_out == m.pcm_start) {
+                size_t shown = CAPTION_LEN(s_turn.texts + s_turn.tts_msg * TEXT_MAX);
+                m.pcm_frames = (uint32_t)(shown * MIC_RATE / TEXT_CHARS_PER_S);
+                s_turn.silent = true;
+                ESP_LOGW(TAG, "TTS failed: showing the text instead");
+            } else {
+                s_turn.mp3_ended = true;
+            }
+            return;
+        }
+        if (!n) {
+            return;
+        }
+    }
+}
+#endif
 
 static void tts_data(const uint8_t *data, size_t len)
 {
@@ -3376,6 +3444,9 @@ static void hatch_task(void *arg)
         }
         if (s_turn.phase == P_WAIT_REPLY) {
             start_tts();
+#if CONFIG_MEOWKIT_TTS
+            http_tts_pump();
+#endif
             decode();
         }
         if (!s_connected) {

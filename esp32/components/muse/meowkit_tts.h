@@ -1,0 +1,22 @@
+#pragma once
+/* MeowKit 語音回覆：文字送自架 TTS，收 MP3（CONFIG_MEOWKIT_TTS，見 meowkit_tts.c） */
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum { MEOWKIT_TTS_RUNNING, MEOWKIT_TTS_ENDED, MEOWKIT_TTS_FAILED } meowkit_tts_state_t;
+
+/* 開始唸 text（複製一份），前一則作廢。沒設 URL 或排不進去回 false：照舊只顯示文字。 */
+bool meowkit_tts_start(const char *text);
+/* 作廢進行中的那則（turn 結束、取消）。 */
+void meowkit_tts_cancel(void);
+/* 取到手的 MP3 位元組；*state 在全部取完後變 ENDED／FAILED。不阻塞。 */
+size_t meowkit_tts_read(uint8_t *buf, size_t max, meowkit_tts_state_t *state);
+
+#ifdef __cplusplus
+}
+#endif

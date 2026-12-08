@@ -24,3 +24,6 @@ muse-simulator.ppm
 # Local gadget provisioning and original-device flash backups.
 .sdk-token
 /backups/
+
+# 本機私有設定（自架伺服器網址）
+esp32/devices/sdkconfig.meowkit.local
