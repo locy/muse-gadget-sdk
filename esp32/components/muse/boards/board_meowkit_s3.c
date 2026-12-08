@@ -125,6 +125,9 @@ static esp_err_t axp173_init(void)
     ESP_RETURN_ON_ERROR(reg_write(s_axp, 0x28, 0xFF), TAG, "LDO2/3");
     ESP_RETURN_ON_ERROR(reg_read(s_axp, 0x12, &v), TAG, "axp173 read");
     ESP_RETURN_ON_ERROR(reg_write(s_axp, 0x12, v | 0x0F), TAG, "power on");
+    /* ADC：電池電壓（bit7）、電池電流（bit6），read_power 要用 */
+    ESP_RETURN_ON_ERROR(reg_read(s_axp, 0x82, &v), TAG, "axp173 read");
+    ESP_RETURN_ON_ERROR(reg_write(s_axp, 0x82, v | 0xC0), TAG, "ADC");
     vTaskDelay(pdMS_TO_TICKS(20));
     return ESP_OK;
 }
@@ -359,6 +362,9 @@ static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t 
     esp_codec_dev_cfg_t in_cfg = { .dev_type = ESP_CODEC_DEV_TYPE_IN, .codec_if = adc, .data_if = data_if };
     *spk = esp_codec_dev_new(&out_cfg);
     *mic = esp_codec_dev_new(&in_cfg);
+    /* muse_audio 開機時直接 open codec，只有休眠喚醒（open_locked）才呼叫 audio_power(true)；
+     * 插 USB 不會休眠，所以功放在這裡先開，否則語音回覆有在播卻沒聲音 */
+    pca_set(IOEXP_PA_EN, 1);
     return *spk && *mic ? ESP_OK : ESP_FAIL;
 }
 
@@ -389,6 +395,57 @@ static bool safe_key(void)
     return muse_gpio_safe_key(TALK_GPIO, true);
 }
 
+/* AXP173 電池／USB 狀態，暫存器照原廠 src/bsp/power/AXP173.cpp。
+ * ponytail: 電量用電壓分段估算（同原廠 getBatLevel），充電中電壓偏高會高估；要準再用庫侖計 0xB0-0xB7 */
+static int battery_pct_from_mv(int mv)
+{
+    static const int kMv[] = { 3200, 3500, 3700, 3900, 4100, 4200 };
+    static const int kPct[] = { 0, 20, 40, 70, 90, 100 };
+    if (mv <= kMv[0]) {
+        return 0;
+    }
+    for (int i = 1; i < 6; i++) {
+        if (mv <= kMv[i]) {
+            return kPct[i - 1] + (mv - kMv[i - 1]) * (kPct[i] - kPct[i - 1]) / (kMv[i] - kMv[i - 1]);
+        }
+    }
+    return 100;
+}
+
+static esp_err_t read_power(muse_power_t *out)
+{
+    uint8_t st, chg, hi, lo;
+    ESP_RETURN_ON_ERROR(reg_read(s_axp, 0x00, &st), TAG, "axp status");
+    ESP_RETURN_ON_ERROR(reg_read(s_axp, 0x01, &chg), TAG, "axp charge");
+    bool battery = chg & 0x20;                 /* REG01 bit5：電池存在 */
+    out->usb = st & 0xA0;                      /* REG00 bit7 ACIN／bit5 VBUS */
+    out->charging = battery && (chg & 0x40);   /* REG01 bit6：充電中 */
+    out->charge_done = false;
+    out->battery_pct = -1;
+    out->battery_mv = 0;
+    if (battery && reg_read(s_axp, 0x78, &hi) == ESP_OK && reg_read(s_axp, 0x79, &lo) == ESP_OK) {
+        out->battery_mv = ((hi << 4) | (lo & 0x0F)) * 11 / 10;   /* 12 bit，1.1 mV/LSB */
+        out->battery_pct = battery_pct_from_mv(out->battery_mv);
+    }
+    static uint16_t s_last = 0xFFFF;   /* USB／充電／電池有變化才印，電量每 10% 印一次 */
+    uint16_t key = (st & 0xA0) | (chg & 0x60) | (out->battery_pct / 10 & 0x0F) << 8;
+    if (key != s_last) {
+        s_last = key;
+        ESP_LOGI(TAG, "power: REG00 0x%02x REG01 0x%02x, usb %d, charging %d, battery %d mV %d%%",
+                 st, chg, out->usb, out->charging, out->battery_mv, out->battery_pct);
+    }
+    return ESP_OK;
+}
+
+static esp_err_t power_off(void)
+{
+    uint8_t v;
+    ESP_RETURN_ON_ERROR(reg_read(s_axp, 0x32, &v), TAG, "axp read");
+    ESP_RETURN_ON_ERROR(reg_write(s_axp, 0x32, v | 0x80), TAG, "power off");   /* REG32 bit7：關機 */
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    return ESP_FAIL;   /* 插著 USB 時 AXP173 不會斷電 */
+}
+
 static const muse_board_t s_board = {
     .name = "MeowKit-S3",
     .width = LCD_H_RES,
@@ -414,6 +471,11 @@ static const muse_board_t s_board = {
     .mic_slot = 0,
     .poll_buttons = poll_buttons,
     .safe_key = safe_key,
+    .read_power = read_power,
+    .charged = MUSE_CHARGED_PERCENT,   /* AXP173 沒有充飽旗標，用百分比 */
+    .power_off = power_off,
+    .power_off_battery_only = true,
+    .battery_shutdown_mv = 3300,
 };
 
 const muse_board_t *muse_board_get(void)
