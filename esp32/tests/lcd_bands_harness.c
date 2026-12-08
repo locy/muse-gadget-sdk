@@ -193,11 +193,11 @@ esp_err_t esp_lcd_panel_io_tx_param(esp_lcd_panel_io_handle_t io, int cmd, const
     return ESP_OK;
 }
 
-static int64_t s_first_tx;   /* "vstart": when a write's first pixels went */
+static int64_t s_wire_ns_per_byte;   /* "vframe": the wire's pace on the fake clock (0: instant) */
 esp_err_t esp_lcd_panel_io_tx_color(esp_lcd_panel_io_handle_t io, int cmd, const void *data, size_t n)
 {
-    (void)io; (void)cmd; (void)data; (void)n;
-    if (!s_first_tx) s_first_tx = fake_now_us;
+    (void)io; (void)cmd; (void)data;
+    fake_now_us += (int64_t)n * s_wire_ns_per_byte / 1000;
     wire_send();
     return ESP_OK;
 }
@@ -292,8 +292,10 @@ static bool send_step(void)
     return true;
 }
 
+static int64_t s_fill_first_us;   /* "vframe": a frame's first piece's fill (its YUV conversion) */
 static void fill(uint8_t *dst, int stride, int row, int rows, void *arg)
 {
+    if (row == 0) fake_now_us += s_fill_first_us;
     (void)dst; (void)stride; (void)row; (void)rows; (void)arg;
 }
 
@@ -344,40 +346,30 @@ int main(int argc, char **argv)
 {
     const char *t = argc > 1 ? argv[1] : "";
     setup();
-    if (!strcmp(t, "vstart")) {
-        /* A video frame whose first piece is ready far past its window waits for the next scan's (800 us behind it
-         * at its first row); one whose task resumes 14 ms late from each wait goes from inside a window or by the
-         * old hold, never at once outside it. */
+    if (!strcmp(t, "vframe")) {
+        /* A call's whole-screen frames, their write times varying +-25 % frame to frame (the fill under them), from
+         * 20 points in the refresh: none meets the scan (te_done's count, on the fake clock). */
         muse_lcd_bands_set_te_phase(300, "host");
         s_te_on = true;
         s_te_next = fake_now_us;
-        fake_now_us += 3 * 16800;
         te_catch_up();
-        int64_t f = s_te_next - 16800 + 300;   /* (the last scan's start: its fall, 600 after its rise, less the lead) */
-        fake_now_us = f + 10000;              /* 10 ms behind the scan at row 0 */
+        fake_now_us += 2 * 16800;
         te_catch_up();
-        s_first_tx = 0;
-        frame_job_t j = { 0, 0, W, 466, 32, fill, NULL };
-        send_frame(&j);
-        wire_drain();
-        printf("vwait chased=%d behind_next=%lld\n", (int)s_frame_chased, (long long)(s_first_tx - (f + 16800)));
-        s_delay_extra_us = 14000;
-        int bad = 0;
-        for (int i = 0; i < 20; i++) {
-            fake_now_us += 1300;
-            te_catch_up();
-            s_first_tx = 0;
-            send_frame(&j);
-            wire_drain();
-            int64_t fall, p, scan;
-            te_now(&fall, &p, &scan);
-            int64_t g = fall;
-            while (g > s_first_tx) g -= p;
-            while (g + p <= s_first_tx) g += p;
-            int64_t b = s_first_tx - g;
-            bad += s_frame_chased && (b < 800 || b >= 3800);
+        /* (and the StopWatch's call: ~27 ms frames, +-10 %, their first piece's fill 2.5 ms) */
+        static const int64_t pace[] = { 32, 48, 56, 62 };   /* ns a byte: ~14, 21, 24, 27 ms for 466 x 466 */
+        for (int v = 0; v < 4; v++) {
+            uint32_t n0 = s_te_video.n, t0 = s_te_video.torn;
+            s_fill_first_us = v == 3 ? 2500 : 0;
+            for (int i = 0; i < 20; i++) {
+                s_wire_ns_per_byte = pace[v] * (v == 3 ? (i % 2 ? 110 : 90) : (i % 2 ? 125 : 75)) / 100;
+                fake_now_us += 16800 / 20 * 7 + (i * 1237) % 16800;
+                te_catch_up();
+                frame_job_t j = { 0, 0, W, 466, 32, fill, NULL };
+                send_frame(&j);
+                wire_drain();
+            }
+            printf("vframe%d n=%u met=%u\n", v, (unsigned)(s_te_video.n - n0), (unsigned)(s_te_video.torn - t0));
         }
-        printf("vlate bad=%d\n", bad);
         printf("--log--\n");
         return 0;
     }

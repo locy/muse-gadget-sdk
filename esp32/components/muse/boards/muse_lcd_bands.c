@@ -479,7 +479,6 @@ static bool start_behind(int y, int n, int64_t w, int64_t px)
 #define CHASE_BEHIND_US 800
 #define CHASE_SPAN_US 3000
 #define CHASE_PIECE_US 200
-static bool s_frame_chased;   /* the last video frame started by chase_start (the host tests) */
 static bool chase_start(te_stats_t *st, int y, int n, int64_t w, int64_t *f_out, int64_t *scan_out)
 {
     bool waited = false;
@@ -859,10 +858,6 @@ static void send_frame(void *arg)
              * behind, then the first piece's fill (the YUV conversion) before it went: a 27 ms frame from there
              * meets the next scan near the bottom. Now from its first piece, the latest start from its own time.) */
             chase = chase_start(&s_te_video, j->y1, j->y2 - j->y1, avg, &c_f, &c_scan);
-            if (!chase && avg) {
-                te_hold(&s_te_video, j->y1, j->y2, avg, 3);   /* (no window found: the old hold, never at once) */
-            }
-            s_frame_chased = chase;
             t_start = esp_timer_get_time();
         }
         if (chase) {

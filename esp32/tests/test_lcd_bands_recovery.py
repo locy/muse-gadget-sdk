@@ -69,14 +69,12 @@ class LcdBandsRecoveryTest(unittest.TestCase):
         self.assertGreater(lines["late"]["sent"], 0)
         self.assertEqual(lines["late"]["bad"], 0)
 
-    def test_a_video_frame_waits_for_a_window_and_rechecks_it(self):
-        # Ready 10 ms behind the scan (past its window): it waits for the next scan's, 800 us behind; with every
-        # wait resuming 14 ms late, a frame goes from inside a window or by the old hold, never outside one.
-        lines, _ = self.run_case("vstart")
-        self.assertEqual(lines["vwait"]["chased"], 1)
-        self.assertGreaterEqual(lines["vwait"]["behind_next"], 800)
-        self.assertLess(lines["vwait"]["behind_next"], 3800)
-        self.assertEqual(lines["vlate"]["bad"], 0)
+    def test_call_video_frames_never_meet_the_scan(self):
+        # Whole-screen frames of 14-24 ms, each +-25 % off the last (the fill under them), and the StopWatch call's
+        # ~27 ms (+-10 %) with a 2.5 ms first-piece fill, from 20 points in the refresh: none meets the scan.
+        lines, _ = self.run_case("vframe")
+        for k in ("vframe0", "vframe1", "vframe2", "vframe3"):
+            self.assertEqual((lines[k]["n"], lines[k]["met"]), (20, 0), lines[k])
 
     def test_a_band_lvgl_gave_up_never_ends_or_reads_into_the_next(self):
         # A's last piece still on the wire when LVGL, its flush wait timed out, queues B (one piece): A's late done
