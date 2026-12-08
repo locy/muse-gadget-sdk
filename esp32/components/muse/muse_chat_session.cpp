@@ -213,6 +213,9 @@ static StreamBufferHandle_t s_in, s_out;
 static std::atomic<uint32_t> s_gen{0};
 #if CONFIG_MEOWKIT_TTS
 static bool s_http_tts;   /* 這個 turn 的語音來自 meowkit_tts */
+static uint32_t s_tts_said;   /* 串流中那則已送出的文字位元組 */
+static bool s_tts_finished;   /* 那則已 finish */
+static void http_tts_stream(int i, bool final);
 #endif
 static std::atomic<bool> s_resting{false};
 
@@ -2133,6 +2136,9 @@ static void message_done(int i, const char *final_text)
         ESP_LOGI(TAG, "message %s done (%u chars)", m.id, (unsigned)n);
         return;
     }
+#if CONFIG_MEOWKIT_TTS
+    http_tts_stream(i, true);   /* 串流中那則：送出剩下的並 finish */
+#endif
     if (m.len && m.tts == TTS_NONE) {
         m.tts = TTS_QUEUED;
     }
@@ -2145,6 +2151,9 @@ static void add_reply_text(int i, const char *text)
     msg_t &m = s_turn.msgs[i];
     mark(M_TEXT);
     append_text(m, text);
+#if CONFIG_MEOWKIT_TTS
+    http_tts_stream(i, false);
+#endif
     show_reply_start(m);   /* ignored once the speech starts */
 }
 
@@ -2648,6 +2657,8 @@ static void start_tts(void)
             s_turn.down_rate = 0;
             mp3dec_init(&s_turn.dec);
             s_http_tts = true;
+            s_tts_said = m.len;
+            s_tts_finished = true;
             ESP_LOGI(TAG, "speaking message %s (%u chars)", m.id, (unsigned)m.len);
             show_reply_start(m);
             return;
@@ -2682,11 +2693,74 @@ static void start_tts(void)
 static void tts_data(const uint8_t *data, size_t len);
 
 #if CONFIG_MEOWKIT_TTS
+/* text[from, len) 裡最後一個句尾（含標點）之後的位置；first：第一段，逗號也算，好早點開口。0：沒有。 */
+static uint32_t sentence_end(const char *t, uint32_t from, uint32_t len, bool first)
+{
+    static const char *const kEnds[] = { "\xe3\x80\x82", "\xef\xbc\x81", "\xef\xbc\x9f", "\xef\xbc\x9b",
+                                         "!", "?", ";", "\n", "\xef\xbc\x8c", "," };   /* 。！？；!?;\n，, */
+    size_t kinds = first ? 10 : 8;
+    uint32_t best = 0;
+    for (uint32_t k = from; k < len; k++) {
+        for (size_t e = 0; e < kinds; e++) {
+            size_t n = strlen(kEnds[e]);
+            if (k + n <= len && !memcmp(t + k, kEnds[e], n)) {
+                best = k + n;
+                if (first) {
+                    return best;   /* 第一段越短越快出聲 */
+                }
+            }
+        }
+    }
+    return best;
+}
+
+/* 訊息 i 的文字邊到邊送 TTS（final：訊息收完，送剩下的並 finish）。 */
+static void http_tts_stream(int i, bool final)
+{
+    if (!s_turn.texts || s_turn.phase != P_WAIT_REPLY) {
+        return;
+    }
+    msg_t &m = s_turn.msgs[i];
+    const char *t = s_turn.texts + i * TEXT_MAX;
+    if (m.tts == TTS_NONE && s_turn.tts_msg < 0 && !final) {
+        if (!sentence_end(t, 0, m.len, true) || !meowkit_tts_begin()) {
+            return;
+        }
+        m.pcm_start = s_turn.pcm_out;
+        m.pcm_frames = 0;
+        m.tts = TTS_ACTIVE;
+        s_turn.tts_msg = i;
+        s_turn.silent = false;
+        s_turn.mp3_len = 0;
+        s_turn.mp3_ended = false;
+        s_turn.kbps = 0;
+        s_turn.down_rate = 0;
+        mp3dec_init(&s_turn.dec);
+        s_http_tts = true;
+        s_tts_said = 0;
+        s_tts_finished = false;
+        ESP_LOGI(TAG, "speaking message %s while it arrives", m.id);
+    }
+    if (!s_http_tts || s_turn.tts_msg != i || s_tts_finished) {
+        return;
+    }
+    uint32_t end = final ? m.len : sentence_end(t, s_tts_said, m.len, s_tts_said == 0);
+    if (end > s_tts_said && meowkit_tts_say(t + s_tts_said, end - s_tts_said)) {
+        s_tts_said = end;
+    }
+    if (final && s_tts_said == m.len && meowkit_tts_finish()) {
+        s_tts_finished = true;
+    }
+}
+
 /* 把 TTS 下載到的 MP3 搬進 s_turn.mp3（session task 上）。失敗且還沒出聲：改回照閱讀速度顯示文字。 */
 static void http_tts_pump(void)
 {
     if (!s_http_tts || s_turn.tts_msg < 0 || s_turn.silent || s_turn.mp3_ended) {
         return;
+    }
+    if (!s_tts_finished && s_turn.msgs[s_turn.tts_msg].done) {
+        http_tts_stream(s_turn.tts_msg, true);   /* 之前佇列滿沒送出去的，再試 */
     }
     static uint8_t buf[2048];
     while (MP3_BUF - s_turn.mp3_len >= sizeof(buf)) {

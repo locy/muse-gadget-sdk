@@ -25,8 +25,11 @@ static const char *TAG = "meowkit_tts";
 #define SB_SIZE (16 * 1024)
 #define CHUNK 1024
 
+typedef enum { REQ_BEGIN, REQ_SAY, REQ_FINISH } req_kind_t;
+
 typedef struct {
-    char *text;
+    req_kind_t kind;
+    char *text;   /* REQ_SAY */
     uint32_t job;
 } req_t;
 
@@ -35,6 +38,7 @@ static StreamBufferHandle_t s_sb;
 static atomic_uint s_job;      /* 最新的工作；換號＝前一個作廢 */
 static atomic_uint s_active;   /* task 已清空 buffer、正在寫的工作 */
 static atomic_bool s_done, s_failed;
+static size_t s_total;   /* task 專用：這則已收到的 MP3 位元組 */
 
 static bool fetch(const req_t *r, uint8_t *buf)
 {
@@ -80,7 +84,8 @@ static bool fetch(const req_t *r, uint8_t *buf)
         total += n;
     }
     ok = total > 0;
-    ESP_LOGI(TAG, "%u chars -> %u bytes MP3", (unsigned)len, (unsigned)total);
+    s_total += total;
+    ESP_LOGI(TAG, "%u bytes of text -> %u bytes MP3", (unsigned)len, (unsigned)total);
 out:
     esp_http_client_cleanup(c);
     return ok;
@@ -95,13 +100,16 @@ static void task(void *arg)
             continue;
         }
         if (atomic_load(&s_job) == r.job && buf) {
-            atomic_store(&s_done, false);
-            atomic_store(&s_failed, false);
-            xStreamBufferReset(s_sb);   /* 讀端在 s_active 換號前不讀，reset 不會撞上 */
-            atomic_store(&s_active, r.job);
-            bool ok = fetch(&r, buf);
-            if (atomic_load(&s_job) == r.job) {
-                atomic_store(&s_failed, !ok);
+            if (r.kind == REQ_BEGIN) {
+                atomic_store(&s_done, false);
+                atomic_store(&s_failed, false);
+                s_total = 0;
+                xStreamBufferReset(s_sb);   /* 讀端在 s_active 換號前不讀，reset 不會撞上 */
+                atomic_store(&s_active, r.job);
+            } else if (r.kind == REQ_SAY && atomic_load(&s_active) == r.job) {
+                fetch(&r, buf);   /* 單段失敗就跳過，其餘照唸 */
+            } else if (r.kind == REQ_FINISH && atomic_load(&s_active) == r.job) {
+                atomic_store(&s_failed, s_total == 0);
                 atomic_store(&s_done, true);
             }
         }
@@ -109,13 +117,26 @@ static void task(void *arg)
     }
 }
 
-bool meowkit_tts_start(const char *text)
+static bool post(req_kind_t kind, const char *text, size_t len)
 {
-    if (!CONFIG_MEOWKIT_TTS_URL[0] || !text || !text[0]) {
+    req_t r = { .kind = kind, .job = atomic_load(&s_job) };
+    if (text && !(r.text = strndup(text, len))) {
+        return false;
+    }
+    if (xQueueSend(s_req, &r, 0) != pdTRUE) {
+        free(r.text);
+        return false;
+    }
+    return true;
+}
+
+bool meowkit_tts_begin(void)
+{
+    if (!CONFIG_MEOWKIT_TTS_URL[0]) {
         return false;
     }
     if (!s_req) {
-        s_req = xQueueCreate(2, sizeof(req_t));
+        s_req = xQueueCreate(24, sizeof(req_t));
         s_sb = xStreamBufferCreateWithCaps(SB_SIZE, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!s_req || !s_sb ||
             xTaskCreatePinnedToCoreWithCaps(task, "meowkit_tts", 6144, NULL, 4, NULL, tskNO_AFFINITY,
@@ -124,15 +145,23 @@ bool meowkit_tts_start(const char *text)
             return false;   /* ponytail: 失敗就留著半初始化狀態，下次照樣回 false，改顯示文字 */
         }
     }
-    req_t r = { .text = strdup(text), .job = atomic_fetch_add(&s_job, 1) + 1 };
-    if (!r.text) {
-        return false;
-    }
-    if (xQueueSend(s_req, &r, 0) != pdTRUE) {
-        free(r.text);
-        return false;
-    }
-    return true;
+    atomic_fetch_add(&s_job, 1);
+    return post(REQ_BEGIN, NULL, 0);
+}
+
+bool meowkit_tts_say(const char *text, size_t len)
+{
+    return s_req && len && post(REQ_SAY, text, len);
+}
+
+bool meowkit_tts_finish(void)
+{
+    return s_req && post(REQ_FINISH, NULL, 0);
+}
+
+bool meowkit_tts_start(const char *text)
+{
+    return text && text[0] && meowkit_tts_begin() && meowkit_tts_say(text, strlen(text)) && meowkit_tts_finish();
 }
 
 void meowkit_tts_cancel(void)
