@@ -32,6 +32,7 @@
 #include <stdio.h>
 #include <sys/stat.h>
 #include "esp_heap_caps.h"
+#include "esp_timer.h"
 
 /* Muse 的字幕／標籤以 LV_FONT_DECLARE(muse_font_cjk_16)（extern const）引用這個字型，
  * 並在第一次用到時「複製」整個 struct。這裡定義成可寫的，在 display_start 尾端
@@ -76,15 +77,22 @@ static const char *TAG = "board";
 #define I2S_DIN GPIO_NUM_3
 
 #define TALK_GPIO GPIO_NUM_6    /* A */
-#define MENU_GPIO GPIO_NUM_18   /* 搖桿下：開選單、往下 */
-#define UP_GPIO GPIO_NUM_12     /* 搖桿上：往上／返回 */
+#define UP_GPIO GPIO_NUM_12     /* 搖桿上 */
+#define DOWN_GPIO GPIO_NUM_18   /* 搖桿下（選單關著時也會打開選單） */
+#define LEFT_GPIO GPIO_NUM_17   /* 搖桿左 */
+#define RIGHT_GPIO GPIO_NUM_8   /* 搖桿右 */
+#define B_GPIO GPIO_NUM_4       /* B：短按＝選單／返回（aux）；長按 3 秒由 meowkit_dualboot 切回 FeralCat */
+#define B_TAP_US 1000000        /* 放開前按住不到 1 秒才算短按 */
+#define FT6336_ADDR 0x38        /* 觸控 */
 
 static i2c_master_bus_handle_t s_i2c;
 static i2c_master_dev_handle_t s_axp, s_pca;
 static uint8_t s_pca_out;
 static esp_lcd_panel_io_handle_t s_io;
 static esp_lcd_panel_handle_t s_panel;
-static muse_gpio_button_t s_talk, s_menu, s_up;
+static muse_gpio_button_t s_talk, s_up, s_down, s_left, s_right, s_b;
+static int64_t s_b_down_us;
+static i2c_master_dev_handle_t s_tp;
 
 static esp_err_t reg_write(i2c_master_dev_handle_t dev, uint8_t reg, uint8_t val)
 {
@@ -160,9 +168,33 @@ static esp_err_t init(void)
     ESP_RETURN_ON_ERROR(i2c_new_master_bus(&i2c_cfg, &s_i2c), TAG, "i2c");
     ESP_RETURN_ON_ERROR(axp173_init(), TAG, "pmu");
     ESP_RETURN_ON_ERROR(pca9557_init(), TAG, "io expander");
+    /* FT6336：RST 已由 pca9557_init 放開；關自動休眠（原廠 touch.hpp）。失敗只是沒有觸控 */
+    if (add_dev(FT6336_ADDR, &s_tp) != ESP_OK || reg_write(s_tp, 0xFE, 0x07) != ESP_OK) {
+        ESP_LOGW(TAG, "FT6336 touch not responding");
+    }
     ESP_RETURN_ON_ERROR(muse_gpio_button_init(&s_talk, TALK_GPIO), TAG, "talk button");
-    ESP_RETURN_ON_ERROR(muse_gpio_button_init(&s_menu, MENU_GPIO), TAG, "menu button");
-    return muse_gpio_button_init(&s_up, UP_GPIO);
+    ESP_RETURN_ON_ERROR(muse_gpio_button_init(&s_up, UP_GPIO), TAG, "joystick up");
+    ESP_RETURN_ON_ERROR(muse_gpio_button_init(&s_down, DOWN_GPIO), TAG, "joystick down");
+    ESP_RETURN_ON_ERROR(muse_gpio_button_init(&s_left, LEFT_GPIO), TAG, "joystick left");
+    ESP_RETURN_ON_ERROR(muse_gpio_button_init(&s_right, RIGHT_GPIO), TAG, "joystick right");
+    return muse_gpio_button_init(&s_b, B_GPIO);
+}
+
+/* FT6336 → LVGL。面板原生直向 240x320，畫面橫放：XY 對調、X 反向（原廠 CTP_HORIZON） */
+static void touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    (void)indev;
+    uint8_t reg = 0x02, b[5];
+    data->state = LV_INDEV_STATE_RELEASED;
+    if (!s_tp || i2c_master_transmit_receive(s_tp, &reg, 1, b, sizeof(b), 50) != ESP_OK || !(b[0] & 0x0F)) {
+        return;
+    }
+    int raw_x = ((b[1] & 0x0F) << 8) | b[2];
+    int raw_y = ((b[3] & 0x0F) << 8) | b[4];
+    int x = LCD_H_RES - raw_y, y = raw_x;
+    data->point.x = x < 0 ? 0 : x >= LCD_H_RES ? LCD_H_RES - 1 : x;
+    data->point.y = y < 0 ? 0 : y >= LCD_V_RES ? LCD_V_RES - 1 : y;
+    data->state = LV_INDEV_STATE_PRESSED;
 }
 
 #if CONFIG_MUSE_CJK_FONT_SD
@@ -290,6 +322,15 @@ static lv_display_t *display_start(lv_indev_t **touch)
     if (!disp || esp_lv_adapter_start() != ESP_OK) {
         return NULL;
     }
+    *touch = NULL;
+    if (s_tp && esp_lv_adapter_lock(-1) == ESP_OK) {
+        lv_indev_t *indev = lv_indev_create();
+        lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
+        lv_indev_set_display(indev, disp);
+        lv_indev_set_read_cb(indev, touch_read_cb);
+        esp_lv_adapter_unlock();
+        *touch = indev;
+    }
     return disp;
 }
 
@@ -377,9 +418,21 @@ static void audio_power(bool on)
 
 static unsigned poll_buttons(void)
 {
-    unsigned ev = muse_gpio_button_poll(&s_talk) | muse_gpio_button_poll(&s_menu) << 2;
-    if (muse_gpio_button_poll(&s_up) & MUSE_BTN_TALK_PRESS) {
-        ev |= MUSE_BTN_UP;
+    unsigned ev = muse_gpio_button_poll(&s_talk);
+    if (muse_gpio_button_poll(&s_up) & MUSE_BTN_TALK_PRESS) ev |= MUSE_BTN_UP;
+    if (muse_gpio_button_poll(&s_down) & MUSE_BTN_TALK_PRESS) ev |= MUSE_BTN_DOWN;
+    if (muse_gpio_button_poll(&s_left) & MUSE_BTN_TALK_PRESS) ev |= MUSE_BTN_LEFT;
+    if (muse_gpio_button_poll(&s_right) & MUSE_BTN_TALK_PRESS) ev |= MUSE_BTN_RIGHT;
+    unsigned b = muse_gpio_button_poll(&s_b);
+    int64_t now = esp_timer_get_time();
+    if (b & MUSE_BTN_TALK_PRESS) {
+        s_b_down_us = now;
+    }
+    if ((b & MUSE_BTN_TALK_RELEASE) && s_b_down_us && now - s_b_down_us < B_TAP_US) {
+        ev |= MUSE_BTN_AUX_PRESS | MUSE_BTN_AUX_RELEASE;   /* 短按：放開時一次送出 */
+    }
+    if (b & MUSE_BTN_TALK_RELEASE) {
+        s_b_down_us = 0;
     }
     return ev;
 }
@@ -451,10 +504,10 @@ static const muse_board_t s_board = {
     .width = LCD_H_RES,
     .height = LCD_V_RES,
     .round = false,
-    .touch = false,
+    .touch = true,
     .diagonal_in = 2.0f,
     .talk_button = "A",
-    .aux_button = "joystick down",
+    .aux_button = "B",
     .wake_button = "A",
     .talk_hint = { LV_ALIGN_BOTTOM_LEFT, 8, -8 },
     .aux_hint = { LV_ALIGN_BOTTOM_RIGHT, -8, -8 },
