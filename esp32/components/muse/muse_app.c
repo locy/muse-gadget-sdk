@@ -29,6 +29,8 @@
 #include "muse_audio.h"
 #if CONFIG_MUSE_AVATAR_SYNC
 #include "muse_avatar.h"
+#elif CONFIG_MUSE_PIXEL_AVATAR
+#include "muse_pixel_avatar.h"
 #endif
 #include "muse_battery.h"
 #include "muse_board.h"
@@ -115,6 +117,8 @@ void muse_app_run(const muse_board_t *board)
     muse_state_init();
 #if CONFIG_MUSE_AVATAR_SYNC
     muse_avatar_start();
+#elif CONFIG_MUSE_PIXEL_AVATAR
+    muse_pixel_avatar_start();   /* the avatar face's pixel pack (no avatar sync) */
 #endif
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
 #if CONFIG_MUSE_LATEST_REPLY

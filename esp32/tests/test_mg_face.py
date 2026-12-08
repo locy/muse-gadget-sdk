@@ -214,12 +214,29 @@ static void t_record(const char *jpeg_path, const char *png_path)
     CHECK(face_jpeg_frame(jpeg, jl, &w, &h, &prog) && w == 480 && h == 480 && !prog);
     size_t cap = sizeof(face_rec_t) + jl;
     uint8_t *blob = malloc(cap);
-    size_t n = face_rec_build(blob, cap, jpeg, (uint32_t)jl, w, h, "\"e1\"", "node-a", "Mika");
+    size_t n = face_rec_build(blob, cap, jpeg, (uint32_t)jl, w, h, "\"e1\"", "node-a", "Mika", FACE_SRC_FILE);
     CHECK(n == cap);
     face_rec_t r;
     const uint8_t *j;
     CHECK(face_rec_check(blob, n, "node-a", &r, &j) == FACE_REC_OK);
     CHECK(r.jpeg_len == jl && !memcmp(j, jpeg, jl) && !strcmp(r.etag, "\"e1\"") && !strcmp(r.name, "Mika"));
+    CHECK(r.version == FACE_REC_VERSION && r.source == FACE_SRC_FILE);
+    /* The source goes with the record: one blob, one write. */
+    uint8_t *ab = malloc(cap);
+    CHECK(face_rec_build(ab, cap, jpeg, (uint32_t)jl, w, h, "\"a1\"", "node-a", "", FACE_SRC_AVATAR) == cap);
+    CHECK(face_rec_check(ab, cap, "node-a", &r, &j) == FACE_REC_OK && r.source == FACE_SRC_AVATAR);
+    ((face_rec_t *)ab)->source = 7;   /* an unknown source: not trusted */
+    CHECK(face_rec_check(ab, cap, "node-a", &r, &j) == FACE_REC_BAD_MAGIC);
+    /* A version 1 record (no source field) still reads, as face.jpg. */
+    size_t v1n = FACE_REC_V1_SIZE + jl;
+    uint8_t *v1 = malloc(v1n);
+    memcpy(v1, blob, FACE_REC_V1_SIZE);
+    ((face_rec_t *)v1)->version = 1;
+    memcpy(v1 + FACE_REC_V1_SIZE, jpeg, jl);
+    CHECK(face_rec_check(v1, v1n, "node-a", &r, &j) == FACE_REC_OK && r.source == FACE_SRC_FILE &&
+          r.jpeg_len == jl && !memcmp(j, jpeg, jl) && !strcmp(r.name, "Mika"));
+    CHECK(face_rec_check(v1, v1n + 4, "node-a", &r, &j) == FACE_REC_BAD_LEN);
+    free(v1); free(ab);
     /* another pairing's node: not ours */
     CHECK(face_rec_check(blob, n, "node-b", &r, &j) == FACE_REC_OTHER_NODE);
     CHECK(face_rec_check(blob, n, "", &r, &j) == FACE_REC_OTHER_NODE);
@@ -233,10 +250,10 @@ static void t_record(const char *jpeg_path, const char *png_path)
     CHECK(face_rec_check(blob, n, "node-a", &r, &j) == FACE_REC_BAD_MAGIC);
     /* a PNG never makes a record that checks */
     uint8_t *pb = malloc(sizeof(face_rec_t) + pl);
-    size_t pn = face_rec_build(pb, sizeof(face_rec_t) + pl, png, (uint32_t)pl, 64, 64, "", "node-a", "");
+    size_t pn = face_rec_build(pb, sizeof(face_rec_t) + pl, png, (uint32_t)pl, 64, 64, "", "node-a", "", FACE_SRC_FILE);
     CHECK(pn && face_rec_check(pb, pn, "node-a", &r, &j) == FACE_REC_BAD_JPEG);
     /* too large to build */
-    CHECK(face_rec_build(blob, cap, jpeg, FACE_JPEG_MAX + 1, w, h, "", "n", "") == 0);
+    CHECK(face_rec_build(blob, cap, jpeg, FACE_JPEG_MAX + 1, w, h, "", "n", "", FACE_SRC_FILE) == 0);
     free(pb); free(blob); free(jpeg); free(png);
     printf("record ok\n");
 }
@@ -280,6 +297,22 @@ static void t_sched(void)
     face_sched_on_look(&s, false, t);
     CHECK((s.next_us - t) / 1000000 == 30);        /* a success resets the backoff */
     face_sched_on_look(&s, true, t);
+    /* An open with no face.jpg: one look owed, never holding the session; another open
+     * while it's owed (backing off) adds nothing. */
+    face_sched_open(&s, t);
+    CHECK(s.owed && !s.hold && s.next_us == t && !face_sched_wants(&s, t, NULL));
+    face_sched_on_look(&s, false, t);
+    int64_t next = s.next_us;
+    face_sched_open(&s, t + 1000);
+    CHECK(s.next_us == next && !face_sched_wants(&s, t + 1000, NULL));
+    face_sched_on_look(&s, true, t);
+    /* A held look whose avatar part failed lets go of the session; its retry stays. */
+    face_sched_now(&s, t);
+    CHECK(face_sched_wants(&s, t, NULL));
+    face_sched_on_look(&s, false, t);
+    face_sched_unhold(&s);
+    CHECK(s.owed && s.next_us > t && !face_sched_wants(&s, t, NULL));
+    face_sched_on_look(&s, true, t);
     printf("sched ok\n");
 }
 
@@ -299,6 +332,37 @@ static void t_pick_name_set(void)
     const char *u = "{\"result\":{\"name\":\"ab\xc3\xa9\xc3\xa9\"}}";   /* ab + two 2-byte chars */
     CHECK(face_identity_name(u, strlen(u), small, sizeof(small)) && !strcmp(small, "ab\xc3\xa9"));
     CHECK(!strcmp(face_label(""), "My Muse") && !strcmp(face_label("Mika"), "Mika"));
+    /* The Muse's avatar standing in for face.jpg: dark first, a JPEG rendition covering the panel, then the next down. */
+    char url[FACE_AVATAR_URL_MAX];
+#define AV_ID(img, rend) "{\"ok\":true,\"result\":{\"name\":\"M\",\"avatar\":{\"image\":" img rend "}}}"
+#define AV_IMG "{\"light\":\"/api/gadget/identity/avatar?v=light\",\"dark\":\"/api/gadget/identity/avatar?v=dark\"}"
+    const char *a1 = AV_ID(AV_IMG, ",\"still_renditions\":{\"sizes\":[128,256,512,1024],\"formats\":[\"jpeg\",\"webp\"]}");
+    CHECK(face_avatar_url(a1, strlen(a1), 466, false, url, sizeof(url)) &&
+          !strcmp(url, "/api/gadget/identity/avatar?v=dark&size=512&format=jpeg"));
+    CHECK(face_avatar_url(a1, strlen(a1), 466, true, url, sizeof(url)) &&
+          !strcmp(url, "/api/gadget/identity/avatar?v=dark&size=256&format=jpeg"));
+    const char *a2 = AV_ID("{\"light\":\"/api/gadget/identity/avatar?v=light\",\"dark\":\"https://x/y\"}",
+                           ",\"still_renditions\":{\"sizes\":[256],\"formats\":[\"webp\"]}");
+    CHECK(face_avatar_url(a2, strlen(a2), 466, false, url, sizeof(url)) &&
+          !strcmp(url, "/api/gadget/identity/avatar?v=light"));   /* no JPEG copy: the still as given */
+    CHECK(!face_avatar_url(a2, strlen(a2), 466, true, url, sizeof(url)) && !url[0]);
+    const char *a3 = AV_ID(AV_IMG, ",\"still_renditions\":{\"sizes\":[1024,2048],\"formats\":[\"jpeg\"]}");
+    CHECK(face_avatar_url(a3, strlen(a3), 466, false, url, sizeof(url)) && strstr(url, "&size=1024&format=jpeg"));
+    CHECK(!face_avatar_url(a3, strlen(a3), 466, true, url, sizeof(url)));
+    const char *none = "{\"ok\":true,\"result\":{\"avatar\":null}}";
+    CHECK(!face_avatar_url(none, strlen(none), 466, false, url, sizeof(url)));
+    const char *bad = AV_ID("{\"dark\":\"/api/gadget/identity/avatar?a b\"}", "");
+    CHECK(!face_avatar_url(bad, strlen(bad), 466, false, url, sizeof(url)));
+    const char *notok = "{\"ok\":false,\"result\":{\"avatar\":{\"image\":" AV_IMG "}}}";
+    CHECK(!face_avatar_url(notok, strlen(notok), 466, false, url, sizeof(url)));
+    CHECK(!face_avatar_url(a1, strlen(a1), 466, false, url, 40));   /* doesn't fit */
+    /* Avatar sync's structural guards: too deep, or a NUL inside a string. */
+    char deep[256];
+    snprintf(deep, sizeof(deep), "{\"ok\":true,\"result\":{\"avatar\":{\"image\":" AV_IMG
+             ",\"x\":[[[[[[[[[[[[1]]]]]]]]]]]]}}}");
+    CHECK(!face_avatar_url(deep, strlen(deep), 466, false, url, sizeof(url)));
+    const char *nul = AV_ID("{\"dark\":\"/api/gadget/identity/avatar?v=\\u0000\"}", "");
+    CHECK(!face_avatar_url(nul, strlen(nul), 466, false, url, sizeof(url)));
     const char *own = "workspace/devices/n1/face.jpg";
     uint32_t len;
     char etag[FACE_ETAG_MAX];
@@ -842,6 +906,419 @@ int main(void)
 """
 
 
+AVATAR_HARNESS = r"""
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "mg_face_core.h"
+
+#define CHECK(x) do { if (!(x)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
+#define ESP_LOGI(tag, ...) do { (void)tag; printf("I "); printf(__VA_ARGS__); printf("\n"); } while (0)
+#define ESP_LOGW(tag, ...) do { (void)tag; printf("W "); printf(__VA_ARGS__); printf("\n"); } while (0)
+#define FACE_MALLOC(n) malloc(n)
+static const char *TAG = "mg.face";
+typedef int portMUX_TYPE;
+static portMUX_TYPE s_mux;
+#define taskENTER_CRITICAL(m) (void)(m)
+#define taskEXIT_CRITICAL(m) (void)(m)
+static struct { int width, height; } s_board = { 466, 466 }, *muse_board = &s_board;
+
+static bool s_have, s_from_avatar;
+static face_rec_t s_rec;
+static char s_name[FACE_NAME_MAX], s_path[FACE_PATH_MAX] = "/fs/raw/workspace/devices/n1/face.jpg";
+static char s_refused[FACE_ETAG_MAX], s_avatar_refused[FACE_ETAG_MAX];
+static uint32_t s_cap = FACE_JPEG_MAX;
+static face_sched_t s_sched;
+static atomic_uint s_forgets;
+static unsigned s_forgets_seen;
+static int64_t s_now = 1000000;
+static int64_t now_us(void) { return s_now; }
+
+/* The session: scripted answers, in order. */
+typedef struct { const char *path; bool gadget; int status; uint32_t total; const char *etag; const char *body; } reply_t;
+static reply_t s_script[8];
+static int s_turn, s_turns;
+static bool face_request(const char *path, const char *const *headers, uint8_t *buf, size_t cap, face_head_t *head,
+                         size_t *got, bool gadget)
+{
+    (void)headers;
+    CHECK(s_turn < s_turns);
+    reply_t r = s_script[s_turn++];
+    CHECK(strstr(path, r.path) != NULL && gadget == r.gadget);
+    face_head_reset(head);
+    *got = 0;
+    if (r.status <= 0) {
+        head->status = -1;
+        return false;
+    }
+    head->status = r.status;
+    if (r.total) {
+        char cr[48];
+        snprintf(cr, sizeof(cr), "bytes 0-0/%u", (unsigned)r.total);
+        face_head_header(head, "Content-Range", 13, cr, strlen(cr));
+    }
+    if (r.etag) face_head_header(head, "ETag", 4, r.etag, strlen(r.etag));
+    if (r.body && buf) {
+        size_t n = strlen(r.body);
+        CHECK(n <= cap);
+        memcpy(buf, r.body, n);
+        *got = n;
+    }
+    return true;
+}
+static void script(int n, const reply_t *r) { memcpy(s_script, r, sizeof(reply_t) * (size_t)n); s_turns = n; s_turn = 0; }
+
+static char s_stored_path[FACE_AVATAR_URL_MAX];
+static const char *s_store_err;
+static int s_stores;
+static const char *fetch_store(const face_head_t *probe, const char *path, bool gadget, uint32_t *len, int *w, int *h)
+{
+    s_stores++;
+    snprintf(s_stored_path, sizeof(s_stored_path), "%s", path);
+    if (s_store_err) return s_store_err;
+    s_have = true;
+    s_from_avatar = gadget;
+    snprintf(s_rec.etag, sizeof(s_rec.etag), "%s", probe->etag);
+    s_rec.jpeg_len = probe->total;
+    *len = probe->total;
+    *w = *h = 466;
+    return NULL;
+}
+static void set_last(const char *fmt, const char *what) { (void)fmt; (void)what; }
+static void finish_set(bool ok, const char *code, const char *message, uint32_t bytes, int w, int h)
+{
+    (void)ok; (void)code; (void)message; (void)bytes; (void)w; (void)h;
+}
+static void read_name(void) {}
+static int s_name_saves, s_erases;
+static bool s_forget_during_save;
+static void name_save(const char *name)
+{
+    (void)name;
+    s_name_saves++;
+    if (s_forget_during_save) atomic_fetch_add(&s_forgets, 1);   /* a Forget lands mid-save */
+}
+static bool config_erase_face(void) { s_erases++; s_name[0] = '\0'; return true; }
+
+/* The boot's load: the stored record (flash), drawn by fakes. */
+static char s_node[FACE_NODE_MAX] = "n1";
+static face_pick_t s_pick;
+static uint8_t *s_flash;
+static size_t s_flash_len;
+static uint8_t *rec_read(size_t *len)
+{
+    *len = s_flash_len;
+    if (!s_flash) return NULL;
+    uint8_t *b = malloc(s_flash_len);
+    memcpy(b, s_flash, s_flash_len);
+    return b;
+}
+static face_size_t size_now(void) { return FACE_SIZE_LARGE; }
+static uint16_t *face_render(const uint8_t *jpeg, size_t len, face_size_t size, const char **why, int *iw, int *ih,
+                             int *scale)
+{
+    (void)jpeg; (void)len; (void)size; (void)why;
+    *iw = *ih = 480;
+    *scale = 1;
+    return malloc(4);
+}
+static void face_plain_render(const uint8_t *jpeg, size_t len) { (void)jpeg; (void)len; }
+static void face_plain_drop(void) {}
+static bool face_pixel_key(const uint8_t *jpeg, size_t len, uint8_t key[32]) { (void)jpeg; (void)len; (void)key; return false; }
+static void face_pixel_identity(const uint8_t key[32], bool ok) { (void)key; (void)ok; }
+static void rec_erase(const char *why) { (void)why; }
+static void face_apply(uint16_t *px) { free(px); }
+
+@FORGOT@
+@NAME_STORE@
+@REFUSED@
+@AVATAR_LOOK@
+@FACE_LOOK@
+@BOOT_LOAD@
+
+static uint8_t *load(const char *path, size_t *len)
+{
+    FILE *f = fopen(path, "rb");
+    CHECK(f);
+    fseek(f, 0, SEEK_END);
+    *len = (size_t)ftell(f);
+    rewind(f);
+    uint8_t *p = malloc(*len);
+    CHECK(fread(p, 1, *len, f) == *len);
+    fclose(f);
+    return p;
+}
+
+#define ID(name, rend) "{\"ok\":true,\"result\":{\"name\":\"" name "\",\"avatar\":{\"image\":{\"dark\":" \
+    "\"/api/gadget/identity/avatar?v=dark\"}" rend "}}}"
+#define JPEGS ",\"still_renditions\":{\"sizes\":[256,512],\"formats\":[\"jpeg\"]}"
+
+static void reset(void)
+{
+    s_have = s_from_avatar = false;
+    memset(&s_rec, 0, sizeof(s_rec));
+    s_name[0] = s_avatar_refused[0] = '\0';
+    s_stores = s_name_saves = s_erases = 0;
+    s_store_err = NULL;
+    s_forget_during_save = false;
+    atomic_store(&s_forgets, 0);
+    s_forgets_seen = 0;
+    face_sched_init(&s_sched);
+    face_sched_now(&s_sched, s_now);
+}
+
+int main(int argc, char **argv)
+{
+    CHECK(argc == 2);
+    /* The source is the record's: after a reboot the stored avatar still stands in (looked at
+     * again), and a record from before the source field reads as face.jpg (kept). */
+    size_t jl;
+    uint8_t *jpeg = load(argv[1], &jl);
+    s_flash_len = sizeof(face_rec_t) + jl;
+    s_flash = malloc(s_flash_len);
+    CHECK(face_rec_build(s_flash, s_flash_len, jpeg, (uint32_t)jl, 480, 480, "\"a1\"", "n1", "", FACE_SRC_AVATAR));
+    reset();
+    face_boot_load();
+    CHECK(s_have && s_from_avatar);
+    reply_t again[] = {
+        { "/face.jpg", false, 404, 0, NULL, NULL },
+        { "/api/gadget/identity", true, 200, 0, NULL, "{\"ok\":true,\"result\":{\"avatar\":null}}" },
+    };
+    script(2, again);
+    face_look(false);
+    CHECK(s_turn == 2);
+    face_rec_t v1;
+    memcpy(&v1, s_flash, sizeof(v1));
+    v1.version = 1;
+    memcpy(s_flash, &v1, FACE_REC_V1_SIZE);
+    memmove(s_flash + FACE_REC_V1_SIZE, s_flash + sizeof(face_rec_t), jl);
+    s_flash_len = FACE_REC_V1_SIZE + jl;
+    reset();
+    face_boot_load();
+    CHECK(s_have && !s_from_avatar);
+    free(s_flash);
+    s_flash = NULL;
+    free(jpeg);
+    printf("source with the record ok\n");
+
+    /* No face.jpg, an avatar whose 512 px copy is over the cap: the 256 px one is stored. */
+    reset();
+    reply_t big[] = {
+        { "/face.jpg", false, 404, 0, NULL, NULL },
+        { "/api/gadget/identity", true, 200, 0, NULL, ID("Mika", JPEGS) },
+        { "size=512&format=jpeg", true, 206, FACE_JPEG_MAX + 1, "\"a512\"", NULL },
+        { "size=256&format=jpeg", true, 206, 9000, "\"a256\"", NULL },
+    };
+    script(4, big);
+    face_look(false);
+    CHECK(s_turn == 4 && s_stores == 1 && strstr(s_stored_path, "size=256&format=jpeg"));
+    CHECK(s_have && s_from_avatar && !strcmp(s_name, "Mika") && !s_sched.owed);
+    printf("smaller rendition ok\n");
+
+    /* A failure that may pass (no answer from the Gadget API) stays owed: looked at again
+     * after the usual wait, and then stored. */
+    reset();
+    reply_t down[] = {
+        { "/face.jpg", false, 404, 0, NULL, NULL },
+        { "/api/gadget/identity", true, -1, 0, NULL, NULL },
+    };
+    script(2, down);
+    face_look(false);
+    CHECK(s_sched.owed && s_sched.next_us == s_now + FACE_RETRY_FIRST_MS * 1000LL && !s_have);
+    CHECK(!face_sched_wants(&s_sched, s_now, NULL));   /* retried later; the session isn't held for it */
+    reply_t up[] = {
+        { "/face.jpg", false, 404, 0, NULL, NULL },
+        { "/api/gadget/identity", true, 200, 0, NULL, ID("Mika", JPEGS) },
+        { "size=512&format=jpeg", true, 206, 9000, "\"a512\"", NULL },
+    };
+    script(3, up);
+    face_look(false);
+    CHECK(!s_sched.owed && s_have && s_from_avatar);
+    /* A broken read or store, too. */
+    reset();
+    s_store_err = "a range wasn't answered";
+    script(3, up);
+    face_look(false);
+    CHECK(s_sched.owed && !s_have);
+    /* An answer is done: no avatar yet, or a copy refused (never read again). */
+    reset();
+    reply_t none[] = {
+        { "/face.jpg", false, 404, 0, NULL, NULL },
+        { "/api/gadget/identity", true, 200, 0, NULL, "{\"ok\":true,\"result\":{\"avatar\":null}}" },
+    };
+    script(2, none);
+    face_look(false);
+    CHECK(!s_sched.owed && !s_have);
+    reset();
+    s_store_err = "PNG refused: the face takes a baseline JPEG";
+    script(3, up);
+    face_look(false);
+    CHECK(!s_sched.owed && !strcmp(s_avatar_refused, "\"a512\""));
+    printf("retry ok\n");
+
+    /* A face.jpg stored before stays when the file goes: the avatar isn't asked. */
+    reset();
+    s_have = true;
+    s_from_avatar = false;
+    reply_t gone[] = { { "/face.jpg", false, 404, 0, NULL, NULL } };
+    script(1, gone);
+    face_look(false);
+    CHECK(s_turn == 1 && s_have && !s_from_avatar && !s_sched.owed);
+    printf("face.jpg kept ok\n");
+
+    /* The Muse's name, saved while a Forget lands: erased again, not kept. */
+    reset();
+    s_forget_during_save = true;
+    script(4, big);
+    face_look(false);
+    CHECK(s_name_saves == 1 && s_erases == 1 && !s_name[0]);
+    /* and none saved once a Forget is pending */
+    reset();
+    atomic_store(&s_forgets, 1);
+    name_store("Mika");
+    CHECK(s_name_saves == 0 && !s_name[0]);
+    printf("name forget ok\n");
+    return 0;
+}
+"""
+
+KICK_HARNESS = r"""
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(x) do { if (!(x)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
+#define ESP_LOGW(tag, ...) do { (void)tag; printf("W "); printf(__VA_ARGS__); printf("\n"); } while (0)
+#define CONFIG_MUSE_STACKS_IN_PSRAM @PSRAM@
+#define MALLOC_CAP_INTERNAL 1
+#define MALLOC_CAP_8BIT 2
+#define MALLOC_CAP_SPIRAM 4
+#define pdPASS 1
+#define FACE_PSRAM_BSS
+static const char *TAG = "mg.face";
+typedef int portMUX_TYPE;
+static portMUX_TYPE s_mux;
+#define taskENTER_CRITICAL(m) (void)(m)
+#define taskEXIT_CRITICAL(m) (void)(m)
+typedef uint8_t StackType_t;
+typedef struct { uint8_t opaque[360]; } StaticTask_t;
+typedef struct task *TaskHandle_t;
+typedef enum { eRunning, eReady, eBlocked, eSuspended, eDeleted } eTaskState;
+struct task { eTaskState state; void *stack; void *tcb; };
+#define FACE_WORKER_STACK    4608
+#define FACE_WORKER_HEADROOM 8192
+#if CONFIG_MUSE_STACKS_IN_PSRAM
+#define FACE_WORKER_INTERNAL sizeof(StaticTask_t)
+#else
+#define FACE_WORKER_INTERNAL FACE_WORKER_STACK
+#endif
+
+/* The heap: the largest internal block, and what's held of each kind. */
+static size_t s_largest = 12288;
+static int s_internal_held, s_psram_held, s_created, s_deleted;
+static void *heap_caps_malloc(size_t n, unsigned caps)
+{
+    if (caps & MALLOC_CAP_INTERNAL) {
+        if (n > s_largest) return NULL;
+        s_internal_held++;
+    } else {
+        s_psram_held++;
+    }
+    void *p = malloc(n + sizeof(unsigned));
+    *(unsigned *)p = caps;
+    return (unsigned *)p + 1;
+}
+static void heap_caps_free(void *p)
+{
+    if (!p) return;
+    unsigned *h = (unsigned *)p - 1;
+    if (*h & MALLOC_CAP_INTERNAL) s_internal_held--; else s_psram_held--;
+    free(h);
+}
+static size_t heap_caps_get_largest_free_block(unsigned caps) { (void)caps; return s_largest; }
+static size_t heap_caps_get_free_size(unsigned caps) { (void)caps; return s_largest + 9000; }
+__attribute__((unused)) static struct task s_task;
+__attribute__((unused)) static TaskHandle_t xTaskCreateStatic(void (*fn)(void *), const char *name, uint32_t depth, void *arg, unsigned prio,
+                                      StackType_t *stack, StaticTask_t *tcb)
+{
+    (void)fn; (void)name; (void)arg; (void)prio;
+    CHECK(depth == FACE_WORKER_STACK && stack && tcb);
+    s_created++;
+    s_task = (struct task){ eRunning, stack, tcb };
+    return &s_task;
+}
+__attribute__((unused)) static int xTaskCreate(void (*fn)(void *), const char *name, uint32_t depth, void *arg, unsigned prio, void *h)
+{
+    (void)fn; (void)name; (void)arg; (void)prio; (void)h;
+    void *stack = heap_caps_malloc(depth, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!stack) return 0;
+    heap_caps_free(stack);
+    s_created++;
+    return pdPASS;
+}
+__attribute__((unused)) static eTaskState eTaskGetState(TaskHandle_t t) { return t->state; }
+__attribute__((unused)) static void vTaskDelete(TaskHandle_t t) { CHECK(t == &s_task && t->state == eSuspended); s_deleted++; t->state = eDeleted; }
+__attribute__((unused)) static void face_worker(void *arg) { (void)arg; }
+
+static atomic_bool s_enabled = true, s_running;
+static bool s_due = true, s_call;
+static unsigned s_w_deferred, s_w_int_before;
+static bool face_work_due(bool open, int64_t now) { (void)open; (void)now; return s_due; }
+static bool face_busy_elsewhere(void) { return s_call; }
+static bool noise_ctrl_is_connected(void) { return true; }
+static int64_t now_us(void) { return 0; }
+static size_t int_free(void) { return heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT); }
+#if CONFIG_MUSE_STACKS_IN_PSRAM
+static StackType_t *s_w_stack;
+static StaticTask_t *s_w_tcb;
+static TaskHandle_t s_w_task;
+static atomic_bool s_w_done;
+#endif
+
+@WORKER_TAIL@
+@KICK@
+
+int main(void)
+{
+    /* The StopWatch at idle: the largest internal block 12 KB. */
+    face_kick();
+#if CONFIG_MUSE_STACKS_IN_PSRAM
+    CHECK(s_created == 1 && atomic_load(&s_running) && s_internal_held == 1 && s_psram_held == 1);
+    /* The run ends: the worker suspends itself, the next tick deletes it and frees its
+     * control block; the PSRAM stack is kept for the next run. */
+    face_kick();
+    CHECK(s_deleted == 0);   /* still running */
+    atomic_store(&s_running, false);
+    atomic_store(&s_w_done, true);
+    s_task.state = eSuspended;
+    s_due = false;
+    s_call = true;   /* a call: nothing starts, and nothing internal is held */
+    face_kick();
+    CHECK(s_deleted == 1 && s_internal_held == 0 && s_psram_held == 1 && !s_w_task);
+    s_call = false;
+    s_due = true;
+    face_kick();
+    CHECK(s_created == 2 && s_psram_held == 1);
+    printf("psram kick ok\n");
+#else
+    CHECK(s_created == 0 && s_w_deferred == 1);   /* an internal 4.6 KB stack needs 12.8 KB */
+    s_largest = 12800;
+    face_kick();
+    CHECK(s_created == 1);
+    printf("internal kick ok\n");
+#endif
+    return 0;
+}
+"""
+
 class FaceCoreTest(unittest.TestCase):
     def test_core(self) -> None:
         with tempfile.TemporaryDirectory(prefix="face-") as d:
@@ -878,6 +1355,34 @@ class FaceCoreTest(unittest.TestCase):
             h.write_text(harness)
             out = compile_and_run(self, [h, MAIN / "mg_face_core.c", FAKES / "cJSON.c"])
         self.assertIn("size ok", out)
+
+    def test_muse_avatar_stands_in_for_face_jpg(self) -> None:
+        src = (MAIN / "mg_face.c").read_text()
+        harness = AVATAR_HARNESS
+        for tag, sig in (("@FORGOT@", "static bool face_forgot("), ("@NAME_STORE@", "static void name_store("),
+                         ("@REFUSED@", "static bool refused_image("), ("@AVATAR_LOOK@", "static bool avatar_look("),
+                         ("@FACE_LOOK@", "static void face_look("), ("@BOOT_LOAD@", "static void face_boot_load(")):
+            harness = harness.replace(tag, function(src, sig))
+        with tempfile.TemporaryDirectory(prefix="face-") as d:
+            h = Path(d) / "h.c"
+            h.write_text(harness)
+            out = compile_and_run(self, [h, MAIN / "mg_face_core.c", FAKES / "cJSON.c"],
+                                  [str(VECTORS / "synthetic_480.jpg")])
+        for line in ("source with the record ok", "smaller rendition ok", "retry ok", "face.jpg kept ok",
+                     "name forget ok"):
+            self.assertIn(line, out)
+
+    def test_worker_starts_at_12_kb_and_holds_nothing_after(self) -> None:
+        src = (MAIN / "mg_face.c").read_text()
+        reap = src[src.index("#if CONFIG_MUSE_STACKS_IN_PSRAM\n/* The last run's task"):src.index("/* Starts the worker if work is due")]
+        for psram, line in (("1", "psram kick ok"), ("0", "internal kick ok")):
+            harness = KICK_HARNESS.replace("@PSRAM@", psram).replace("@WORKER_TAIL@", reap).replace(
+                "@KICK@", function(src, "static void face_kick("))
+            with tempfile.TemporaryDirectory(prefix="face-") as d:
+                h = Path(d) / "h.c"
+                h.write_text(harness)
+                out = compile_and_run(self, [h])
+            self.assertIn(line, out)
 
     def test_atomic_store(self) -> None:
         src = (MAIN / "mg_face.c").read_text()

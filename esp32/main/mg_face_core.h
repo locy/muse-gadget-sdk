@@ -141,7 +141,11 @@ uint32_t face_etag_tag(const char *etag);
 /* ---- The stored record (one NVS blob) ----------------------------------- */
 
 #define FACE_REC_MAGIC   0x4D474641u   /* "MGFA" */
-#define FACE_REC_VERSION 1
+#define FACE_REC_VERSION 2      /* 1: the same without source (face.jpg), still read */
+typedef enum {
+    FACE_SRC_FILE = 0,     /* workspace/devices/<node_id>/face.jpg */
+    FACE_SRC_AVATAR = 1,   /* the Muse's own avatar, standing in while there's no face.jpg */
+} face_src_t;
 typedef struct {
     uint32_t magic;
     uint32_t version;
@@ -151,12 +155,15 @@ typedef struct {
     char etag[FACE_ETAG_MAX];
     char node[FACE_NODE_MAX];     /* the node it was read for */
     char name[FACE_NAME_MAX];     /* the Muse's name, "" until known */
+    uint32_t source;              /* face_src_t (version 2 on) */
 } face_rec_t;
+#define FACE_REC_V1_SIZE offsetof(face_rec_t, source)
 
 /* header || JPEG into out (out_cap >= sizeof(face_rec_t) + jpeg_len). The
  * length, 0 if it doesn't fit. */
 size_t face_rec_build(uint8_t *out, size_t out_cap, const uint8_t *jpeg, uint32_t jpeg_len,
-                      int width, int height, const char *etag, const char *node, const char *name);
+                      int width, int height, const char *etag, const char *node, const char *name,
+                      face_src_t source);
 
 typedef enum {
     FACE_REC_OK = 0,
@@ -203,13 +210,18 @@ face_nvs_plan_t face_nvs_plan(uint32_t total_entries, uint32_t free_entries, uin
 
 /* ---- When to look ------------------------------------------------------ */
 
-/* Never a re-check of what the gadget has: one look is owed at boot, at the
- * face's selection, at setup (a restart: the boot's) and on face.set or a
- * console check, and nothing else asks for one. An owed look waits for a
- * session (taken at the next open) and is retried after a failure (30 s
- * doubling to 5 min); one that got an answer, picture or none, is done. While
- * a look is owed (its first 15 min), face_sched_wants() says so: the device
- * session's active task. */
+/* No re-check of a face.jpg the gadget has: one look is owed at boot, at
+ * the face's selection, at setup (a restart: the boot's) and on face.set or
+ * a console check. While there's no face.jpg (no picture, or the Muse's
+ * avatar standing in), a session's open owes one more (face_sched_open):
+ * at most one per open, none while a look is owed already, and it never
+ * holds the session (a probe of face.jpg, the identity and a probe of the
+ * avatar's copy: three small requests on a session that's open anyway). An
+ * owed look waits for a session (taken at the next open) and is retried
+ * after a failure (30 s doubling to 5 min); one that got an answer, picture
+ * or none, is done. While a held look is owed (its first 15 min),
+ * face_sched_wants() says so: the device session's active task. A failure
+ * past face.jpg (the avatar's) lets go of it (face_sched_unhold). */
 #define FACE_RETRY_FIRST_MS      (30 * 1000)        /* a failed look: 30 s, doubling, */
 #define FACE_RETRY_MAX_MS        (5 * 60 * 1000)    /* ...to 5 min */
 #define FACE_OWED_HOLD_MS        (15 * 60 * 1000)   /* an owed look holds the session's task at most this */
@@ -218,7 +230,8 @@ typedef struct {
     uint64_t session;          /* the session generation seen last (0 none) */
     int64_t next_us;           /* the next look; 0: none planned */
     int retry_ms;              /* the next failure's wait */
-    bool owed;                 /* a look is owed (boot, selection, face.set) */
+    bool owed;                 /* a look is owed (boot, selection, face.set, an open without face.jpg) */
+    bool hold;                 /* ...and it holds the session's task (not an open's) */
     int64_t owed_us;           /* ...since */
 } face_sched_t;
 
@@ -231,6 +244,11 @@ void face_sched_on_look(face_sched_t *s, bool ok, int64_t now_us);
 bool face_sched_due(const face_sched_t *s, bool session_open, int64_t now_us);
 /* A look owed now: boot, the face's selection, face.set, a console check. */
 void face_sched_now(face_sched_t *s, int64_t now_us);
+/* A session opened with no face.jpg stored: a look owed, not held, unless
+ * one is owed already. */
+void face_sched_open(face_sched_t *s, int64_t now_us);
+/* The look still owed stops holding the session (its retries stay). */
+void face_sched_unhold(face_sched_t *s);
 /* The device session's task: a look owed (its first FACE_OWED_HOLD_MS);
  * *until_us: when that hold ends. */
 bool face_sched_wants(const face_sched_t *s, int64_t now_us, int64_t *until_us);
@@ -256,6 +274,17 @@ bool face_avatar_shown(face_pick_t pick, bool have_picture);
 bool face_identity_name(const char *json, size_t len, char *out, size_t cap);
 /* The label to show: the stored name, or "My Muse". */
 const char *face_label(const char *stored_name);
+
+/* The Muse's own avatar, the face's stand-in while face.jpg isn't there:
+ * GET FACE_AVATAR_PATH on the Gadget API, {"ok":true,"result":{"avatar":
+ * {"image":{"light":URL,"dark":URL},"still_renditions":{"sizes":[...],
+ * "formats":[...]}}}}. The dark copy (the face's), else the light one; when
+ * the identity lists JPEG renditions, the smallest listed size of at least
+ * edge px (below: the largest size under edge instead) as &size=N&format=jpeg,
+ * else the URL as given (below: none). False: no avatar or no usable URL. */
+#define FACE_AVATAR_PATH       "/api/gadget/identity"
+#define FACE_AVATAR_URL_MAX    384
+bool face_avatar_url(const char *json, size_t len, int edge, bool below, char *out, size_t cap);
 
 /* ---- face.set ----------------------------------------------------------- */
 

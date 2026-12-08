@@ -49,6 +49,10 @@
 #include "muse_ui.h"
 #include "noise_control.h"
 #include "muse_voice.h"
+#if CONFIG_MUSE_PIXEL_AVATAR && !CONFIG_MUSE_AVATAR_SYNC
+#include "mbedtls/md.h"
+#include "muse_pixel_avatar.h"
+#endif
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
 #include "muse_call.h"
 #endif
@@ -74,11 +78,21 @@ static const char *const TAG = "mg.face";
  * store, a Pick or Size change), started by mg_face_tick() on the app's own
  * loop (no timer, no task of its own) and deleted once nothing is due. The
  * worker's stack is internal while it runs (an NVS write from a PSRAM stack
- * asserts where spi_flash turns the cache off), and it never starts during
- * a call or a video stream, nor when internal RAM is short. Only a spinlock
- * and a few atomic flags stay internal. */
-#define FACE_WORKER_STACK    4608   /* 2,504 B used at most (ESP-Mosaico: a fetch, decode and store) */
+ * asserts where spi_flash turns the cache off), except where flash writes
+ * keep the cache on (CONFIG_MUSE_STACKS_IN_PSRAM): there its stack is PSRAM
+ * (made once, kept) and only its control block is internal, made per run
+ * and freed once the run's task is deleted (by mg_face_tick(), never by
+ * itself). It never starts during a call or a video stream, nor when
+ * internal RAM is short. Only a spinlock and a few atomic flags stay
+ * internal. */
+#define FACE_WORKER_STACK    4608   /* 2,504 B used at most (ESP-Mosaico: a fetch, decode and store; measured
+                                       before the avatar's stand-in, whose buffers are PSRAM; face? shows each run's) */
 #define FACE_WORKER_HEADROOM 8192   /* internal RAM the worker leaves, beside its stack */
+#if CONFIG_MUSE_STACKS_IN_PSRAM
+#define FACE_WORKER_INTERNAL sizeof(StaticTask_t)   /* the control block; the stack is PSRAM */
+#else
+#define FACE_WORKER_INTERNAL FACE_WORKER_STACK
+#endif
 #if CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY
 #define FACE_PSRAM_BSS   EXT_RAM_BSS_ATTR
 #else
@@ -96,10 +110,17 @@ static const char *const TAG = "mg.face";
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 static atomic_bool s_enabled;        /* mg_face_start ran: not SAFE, a colour panel */
 static atomic_bool s_running;        /* a worker task exists */
+#if CONFIG_MUSE_STACKS_IN_PSRAM
+static StackType_t *s_w_stack FACE_PSRAM_BSS;   /* the worker's stack (PSRAM, made once) */
+static StaticTask_t *s_w_tcb FACE_PSRAM_BSS;    /* its control block (internal, per run) */
+static TaskHandle_t s_w_task FACE_PSRAM_BSS;    /* the run's task until face_reap() deletes it */
+static atomic_bool s_w_done;                    /* the run is over: it suspended itself */
+#endif
 static face_sched_t s_sched FACE_PSRAM_BSS;
 static face_pick_t s_pick FACE_PSRAM_BSS;
 static face_size_t s_size FACE_PSRAM_BSS;           /* the avatar face's Size (Large / Small) */
 static bool s_have FACE_PSRAM_BSS;                  /* a picture is stored (and checked) */
+static bool s_from_avatar FACE_PSRAM_BSS;           /* ...the Muse's own avatar (s_rec.source), until a face.jpg */
 static face_rec_t s_rec FACE_PSRAM_BSS;             /* its header */
 static char s_name[FACE_NAME_MAX] FACE_PSRAM_BSS;   /* the Muse's name, "" until known */
 static char s_node[FACE_NODE_MAX] FACE_PSRAM_BSS;
@@ -424,6 +445,96 @@ static void face_plain_apply(bool show)
 static void face_plain_drop(void) {}
 #endif
 
+#if CONFIG_MUSE_PIXEL_AVATAR && !CONFIG_MUSE_AVATAR_SYNC
+/* The pixel pack's source key (no avatar sync here, so the stored picture is
+ * its source): the JPEG's own digest, so a new picture hides a pack made from
+ * the last one and the same picture keeps it. */
+static bool face_pixel_key(const uint8_t *jpeg, size_t len, uint8_t key[32])
+{
+    static const char domain[] = "muse-pixel-face-v1";
+    mbedtls_md_context_t md;
+    mbedtls_md_init(&md);
+    bool ok = !mbedtls_md_setup(&md, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 0) && !mbedtls_md_starts(&md) &&
+              !mbedtls_md_update(&md, (const uint8_t *)domain, sizeof(domain)) &&
+              !mbedtls_md_update(&md, jpeg, len) && !mbedtls_md_finish(&md, key);
+    mbedtls_md_free(&md);
+    return ok;
+}
+static void face_pixel_identity(const uint8_t key[32], bool ok)
+{
+    if (ok) {
+        muse_pixel_avatar_identity(key);
+    } else {
+        muse_pixel_avatar_identity_unavailable();
+    }
+}
+
+/* The stored record, checked for this node, and its JPEG's key (NULL:
+ * none; the caller frees it). */
+static uint8_t *face_pixel_stored(face_rec_t *hdr, const uint8_t **jpeg, uint8_t key[32])
+{
+    char node[FACE_NODE_MAX];
+    taskENTER_CRITICAL(&s_mux);
+    bool have = s_have;
+    memcpy(node, s_node, sizeof(node));
+    taskEXIT_CRITICAL(&s_mux);
+    size_t len;
+    uint8_t *blob = have ? rec_read(&len) : NULL;
+    if (!blob || face_rec_check(blob, len, node, hdr, jpeg) != FACE_REC_OK || !face_pixel_key(*jpeg, hdr->jpeg_len, key)) {
+        free(blob);
+        return NULL;
+    }
+    return blob;
+}
+
+uint16_t *mg_face_pixel_picture(int *w, int *h, uint8_t key[32])
+{
+    face_rec_t hdr;
+    const uint8_t *jpeg;
+    uint8_t *blob = face_pixel_stored(&hdr, &jpeg, key);
+    if (!blob) {
+        return NULL;
+    }
+    int pw = muse_board->width, ph = muse_board->height, iw, ih, sc;
+    uint16_t *px = FACE_MALLOC((size_t)pw * ph * sizeof(uint16_t));
+    if (px && mg_face_jpeg_decode(jpeg, hdr.jpeg_len, px, pw, ph, &iw, &ih, &sc)) {
+        free(px);
+        px = NULL;
+    }
+    free(blob);
+    *w = pw;
+    *h = ph;
+    return px;
+}
+
+void mg_face_pixel_identity(void)
+{
+    unsigned forgets = atomic_load(&s_forgets);
+    face_rec_t hdr;
+    const uint8_t *jpeg;
+    uint8_t key[32];
+    uint8_t *blob = face_pixel_stored(&hdr, &jpeg, key);
+    bool have = blob != NULL;
+    free(blob);
+    if (have && atomic_load(&s_forgets) == forgets) {
+        muse_pixel_avatar_identity(key);   /* not if a Forget came meanwhile */
+    }
+}
+#else
+static bool face_pixel_key(const uint8_t *jpeg, size_t len, uint8_t key[32])
+{
+    (void)jpeg;
+    (void)len;
+    (void)key;
+    return false;
+}
+static void face_pixel_identity(const uint8_t key[32], bool ok)
+{
+    (void)key;
+    (void)ok;
+}
+#endif
+
 /* What shows now: the avatar face over the picture, or the default. */
 static void face_apply(uint16_t *rendered)
 {
@@ -485,9 +596,12 @@ static void face_boot_load(void)
     const char *why = NULL;
     uint16_t *px = NULL;
     int iw = 0, ih = 0, sc = 1;
+    uint8_t pixel_key[32];
+    bool pixel_ok = false;
     if (c == FACE_REC_OK) {
         px = face_render(jpeg, hdr.jpeg_len, size_now(), &why, &iw, &ih, &sc);
         face_plain_render(jpeg, hdr.jpeg_len);
+        pixel_ok = face_pixel_key(jpeg, hdr.jpeg_len, pixel_key);
     }
     free(blob);
     if (c != FACE_REC_OK || (!px && why && strcmp(why, "out of memory") != 0)) {
@@ -501,11 +615,13 @@ static void face_boot_load(void)
     taskENTER_CRITICAL(&s_mux);
     s_have = true;
     s_rec = hdr;
+    s_from_avatar = hdr.source == FACE_SRC_AVATAR;
     taskEXIT_CRITICAL(&s_mux);
     ESP_LOGI(TAG, "stored picture: slot rec, %u bytes, %dx%d, etag #%08x; face %s, size %s",
              (unsigned)hdr.jpeg_len, iw, ih, (unsigned)face_etag_tag(hdr.etag),
              s_pick == FACE_PICK_AVATAR ? "avatar" : s_pick == FACE_PICK_PIXEL ? "pixel (picked)" : "pixel",
              face_size_name(size_now()));
+    face_pixel_identity(pixel_key, pixel_ok);
     face_apply(px);
 }
 
@@ -563,9 +679,10 @@ static void req_frame(void *ctx, int status, const uint8_t *data, size_t len, bo
 
 /* One GET, answered or failed within FACE_REQ_MS. The reply's head in *head,
  * its body in buf; a body longer than cap fails it (a range, /identity). The
- * probe passes no buf: its body isn't kept. False if it never finished. */
+ * probe passes no buf: its body isn't kept. False if it never finished.
+ * gadget: on the VM's Gadget API (the Muse's avatar), not the daemon. */
 static bool face_request(const char *path, const char *const *headers, uint8_t *buf, size_t cap,
-                         face_head_t *head, size_t *got)
+                         face_head_t *head, size_t *got, bool gadget)
 {
     xSemaphoreTake(s_req_lock, portMAX_DELAY);
     uint32_t gen = ++s_req.gen;
@@ -576,7 +693,9 @@ static bool face_request(const char *path, const char *const *headers, uint8_t *
     s_req.overflow = s_req.finished = false;
     xSemaphoreGive(s_req_lock);
     xSemaphoreTake(s_req.done, 0);
-    int64_t id = noise_ctrl_req_open_hdr("GET", path, headers, true, req_frame, req_hdr, (void *)(uintptr_t)gen);
+    int64_t id = gadget ? noise_ctrl_req_open_gadget_api_hdr("GET", path, headers, true, req_frame, req_hdr,
+                                                             (void *)(uintptr_t)gen)
+                        : noise_ctrl_req_open_hdr("GET", path, headers, true, req_frame, req_hdr, (void *)(uintptr_t)gen);
     bool ok = id != 0;
     if (ok) {
         ok = xSemaphoreTake(s_req.done, pdMS_TO_TICKS(FACE_REQ_MS)) == pdTRUE;
@@ -609,6 +728,23 @@ static bool face_forgot(void)
  * no such route, such as the phone-relayed device session): not asked again. */
 static bool s_identity_refused;
 
+/* Keeps the Muse's name (the label and NVS). A Forget during the save
+ * erases again: the last owner's name never outlives it. */
+static void name_store(const char *name)
+{
+    if (face_forgot() || strcmp(name, s_name) == 0) {
+        return;
+    }
+    taskENTER_CRITICAL(&s_mux);
+    snprintf(s_name, sizeof(s_name), "%s", name);
+    taskEXIT_CRITICAL(&s_mux);
+    name_save(name);
+    if (face_forgot()) {
+        config_erase_face();
+    }
+    ESP_LOGI(TAG, "the Muse's name: %u bytes (kept with the picture)", (unsigned)strlen(name));
+}
+
 static void read_name(void)
 {
     if (s_identity_refused) {
@@ -621,22 +757,9 @@ static void read_name(void)
     face_head_t head;
     size_t got = 0;
     char name[FACE_NAME_MAX];
-    if (face_request("/identity", NULL, (uint8_t *)buf, FACE_IDENTITY_MAX, &head, &got) &&
+    if (face_request("/identity", NULL, (uint8_t *)buf, FACE_IDENTITY_MAX, &head, &got, false) &&
         head.status == 200 && face_identity_name(buf, got, name, sizeof(name))) {
-        if (face_forgot()) {
-            free(buf);
-            return;
-        }
-        if (strcmp(name, s_name) != 0) {
-            taskENTER_CRITICAL(&s_mux);
-            snprintf(s_name, sizeof(s_name), "%s", name);
-            taskEXIT_CRITICAL(&s_mux);
-            name_save(name);
-            if (face_forgot()) {
-                config_erase_face();
-            }
-            ESP_LOGI(TAG, "the Muse's name: %u bytes (kept with the picture)", (unsigned)strlen(name));
-        }
+        name_store(name);
     } else {
         ESP_LOGW(TAG, "GET /identity: %d (%u bytes)", head.status, (unsigned)got);
         s_identity_refused = head.status == 403 || head.status == 404;
@@ -644,8 +767,10 @@ static void read_name(void)
     free(buf);
 }
 
-/* Downloads, checks and stores a changed picture. NULL on success, else why. */
-static const char *fetch_store(const face_head_t *probe, uint32_t *out_len, int *out_w, int *out_h)
+/* Downloads, checks and stores a changed picture: face.jpg, or the Muse's
+ * own avatar on the Gadget API (gadget). NULL on success, else why. */
+static const char *fetch_store(const face_head_t *probe, const char *path, bool gadget, uint32_t *out_len,
+                               int *out_w, int *out_h)
 {
     uint32_t total = probe->status == 206 ? probe->total : probe->content_length;
     uint8_t *jpeg = FACE_MALLOC(total);
@@ -667,17 +792,21 @@ static const char *fetch_store(const face_head_t *probe, uint32_t *out_len, int 
         char range[48];
         face_range_header(range, sizeof(range), first, last);
         const char *headers[5] = { "Range", range, NULL, NULL, NULL };
-        if (etag[0]) {
+        if (etag[0] && !gadget) {
             headers[2] = "If-Range";
             headers[3] = etag;
         }
         face_head_t head;
         size_t got = 0;
-        if (!face_request(s_path, headers, piece, chunk, &head, &got)) {
+        if (!face_request(path, headers, piece, chunk, &head, &got, gadget)) {
             err = head.status == -2 ? "a reply too large for the session" : "a range wasn't answered";
             break;
         }
         ranges++;
+        if (gadget && strcmp(head.etag, etag) != 0) {
+            err = "the avatar changed while it was read";   /* each range names its copy */
+            break;
+        }
         if (head.status == 206 && head.range_start_ok && head.have_total && head.total == total &&
             face_asm_put(&a, head.range_start, piece, got) && got == last - first + 1) {
             continue;
@@ -715,9 +844,12 @@ static const char *fetch_store(const face_head_t *probe, uint32_t *out_len, int 
         return why;
     }
     face_plain_render(jpeg, total);
+    uint8_t pixel_key[32];
+    bool pixel_ok = face_pixel_key(jpeg, total, pixel_key);
     size_t cap = sizeof(face_rec_t) + total;
     uint8_t *blob = FACE_MALLOC(cap);
-    size_t blen = blob ? face_rec_build(blob, cap, jpeg, total, iw, ih, etag, s_node, s_name) : 0;
+    size_t blen = blob ? face_rec_build(blob, cap, jpeg, total, iw, ih, etag, s_node, s_name,
+                                        gadget ? FACE_SRC_AVATAR : FACE_SRC_FILE) : 0;
     free(jpeg);
     if (face_forgot()) {
         free(blob);
@@ -742,6 +874,7 @@ static const char *fetch_store(const face_head_t *probe, uint32_t *out_len, int 
     taskENTER_CRITICAL(&s_mux);
     s_have = true;
     s_rec = hdr;
+    s_from_avatar = gadget;
     face_pick_t before = s_pick;
     s_pick = face_pick_after_store(s_pick);
     face_pick_t after = s_pick;
@@ -750,8 +883,10 @@ static const char *fetch_store(const face_head_t *probe, uint32_t *out_len, int 
         pick_save(after);
         ESP_LOGI(TAG, "the first picture picked the avatar face");
     }
-    ESP_LOGI(TAG, "stored: slot rec, %u bytes in %d ranges, %d ms, %dx%d (1/%d), etag #%08x", (unsigned)total,
-             ranges, ms, iw, ih, sc, (unsigned)face_etag_tag(etag));
+    ESP_LOGI(TAG, "stored%s: slot rec, %u bytes in %d ranges, %d ms, %dx%d (1/%d), etag #%08x",
+             gadget ? " (the Muse's avatar)" : "", (unsigned)total, ranges, ms, iw, ih, sc,
+             (unsigned)face_etag_tag(etag));
+    face_pixel_identity(pixel_key, pixel_ok);
     face_apply(px);
     *out_len = total;
     *out_w = iw;
@@ -786,6 +921,97 @@ static void finish_set(bool ok, const char *code, const char *message, uint32_t 
     noise_ctrl_send_command_result(gen, id, result);
 }
 
+static char s_avatar_refused[FACE_ETAG_MAX] FACE_PSRAM_BSS;   /* the avatar copy last refused */
+
+/* fetch_store()'s refusals of the picture itself (not a baseline JPEG):
+ * the same file is never read again. Anything else may pass. */
+static bool refused_image(const char *err)
+{
+    return strncmp(err, "PNG", 3) == 0 || strncmp(err, "WebP", 4) == 0 || strstr(err, "JPEG") != NULL;
+}
+
+/* No face.jpg: the Muse's own avatar from the Gadget API, stored as the
+ * face until a face.jpg comes (never asked to make one). Looked at again at
+ * each session's open while it stands in. False: a failure that may pass
+ * (no answer, a server error, short memory, a broken read or store),
+ * looked at again after the usual wait; an answer (no avatar, unchanged,
+ * stored, refused) is true. */
+static bool avatar_look(void)
+{
+    char *buf = FACE_MALLOC(FACE_IDENTITY_MAX + FACE_AVATAR_URL_MAX);   /* the identity, then the copy's URL */
+    if (!buf) {
+        return false;
+    }
+    char *url = buf + FACE_IDENTITY_MAX;
+    face_head_t head;
+    size_t identity_len = 0;
+    if (!face_request(FACE_AVATAR_PATH, NULL, (uint8_t *)buf, FACE_IDENTITY_MAX, &head, &identity_len, true) ||
+        head.status != 200) {
+        ESP_LOGI(TAG, "avatar: GET " FACE_AVATAR_PATH ": %d", head.status);
+        set_last("%s", "no face.jpg; the Muse's avatar wasn't answered");
+        free(buf);
+        /* No such route for this session: an answer, asked again at the next open. */
+        return head.status == 403 || head.status == 404;
+    }
+    char name[FACE_NAME_MAX];
+    if (!s_name[0] && face_identity_name(buf, identity_len, name, sizeof(name))) {
+        name_store(name);
+    }
+    taskENTER_CRITICAL(&s_mux);
+    char stored[FACE_ETAG_MAX];
+    snprintf(stored, sizeof(stored), "%s", s_have && s_from_avatar ? s_rec.etag : "");
+    uint32_t stored_len = s_have && s_from_avatar ? s_rec.jpeg_len : 0;
+    taskEXIT_CRITICAL(&s_mux);
+    int edge = muse_board->width > muse_board->height ? muse_board->width : muse_board->height;
+    static const char *const probe_headers[] = { "Range", "bytes=0-0", NULL };
+    bool done = true;
+    /* The copy covering the panel, else (too large to keep) the next one down. */
+    for (int below = 0; below < 2; below++) {
+        if (!face_avatar_url(buf, identity_len, edge, below, url, FACE_AVATAR_URL_MAX)) {
+            if (!below) {
+                ESP_LOGI(TAG, "avatar: none in the identity yet");
+                set_last("%s", "no face.jpg; the Muse has no avatar yet");
+            }
+            break;
+        }
+        size_t got = 0;
+        bool answered = face_request(url, probe_headers, NULL, 0, &head, &got, true);
+        face_probe_t p = answered ? face_probe_decide(&head, stored, stored_len, s_cap) : FACE_PROBE_FAILED;
+        if (p == FACE_PROBE_CHANGED && head.etag[0] && !strcmp(head.etag, s_avatar_refused)) {
+            p = FACE_PROBE_SAME;   /* refused before (not a baseline JPEG): not read again */
+        }
+        ESP_LOGI(TAG, "avatar look: %s (HTTP %d, %u bytes, etag #%08x)", face_probe_name(p), head.status,
+                 (unsigned)(head.status == 206 ? head.total : head.content_length), (unsigned)face_etag_tag(head.etag));
+        if (p == FACE_PROBE_TOO_LARGE) {
+            continue;
+        }
+        if (p == FACE_PROBE_FAILED) {
+            set_last("%s", "no face.jpg; the Muse's avatar wasn't answered");
+            done = false;
+        } else if (p == FACE_PROBE_CHANGED) {
+            uint32_t len = 0;
+            int w = 0, h = 0;
+            const char *err = fetch_store(&head, url, true, &len, &w, &h);
+            if (err) {
+                ESP_LOGW(TAG, "avatar not stored: %s", err);
+                set_last("the Muse's avatar not stored: %s", err);
+                if (refused_image(err)) {
+                    snprintf(s_avatar_refused, sizeof(s_avatar_refused), "%s", head.etag);
+                } else {
+                    done = strncmp(err, "forgotten", 9) == 0;
+                }
+            } else {
+                set_last("%s", "the Muse's avatar stored and shown");
+            }
+        } else if (p == FACE_PROBE_SAME) {
+            set_last("%s", "the Muse's avatar, up to date");
+        }
+        break;
+    }
+    free(buf);
+    return done;
+}
+
 /* One look: the name, then the file's size and ETag, then what to do. */
 static void face_look(bool forced)
 {
@@ -796,11 +1022,13 @@ static void face_look(bool forced)
     face_head_t head;
     size_t got = 0;
     /* The body isn't kept (the one byte of a 206, or a 404's message). */
-    bool answered = face_request(s_path, probe_headers, NULL, 0, &head, &got);
+    bool answered = face_request(s_path, probe_headers, NULL, 0, &head, &got, false);
     taskENTER_CRITICAL(&s_mux);
     char stored[FACE_ETAG_MAX];
-    snprintf(stored, sizeof(stored), "%s", s_have ? s_rec.etag : "");
-    uint32_t stored_len = s_have ? s_rec.jpeg_len : 0;
+    /* The Muse's avatar standing in is never face.jpg's "unchanged". */
+    bool from_face = s_have && !s_from_avatar;
+    snprintf(stored, sizeof(stored), "%s", from_face ? s_rec.etag : "");
+    uint32_t stored_len = from_face ? s_rec.jpeg_len : 0;
     taskEXIT_CRITICAL(&s_mux);
     face_probe_t p = answered ? face_probe_decide(&head, stored, stored_len, s_cap) : FACE_PROBE_FAILED;
     bool refused_again = p == FACE_PROBE_CHANGED && head.etag[0] && !strcmp(head.etag, s_refused);
@@ -809,11 +1037,15 @@ static void face_look(bool forced)
     }
     ESP_LOGI(TAG, "look: %s (HTTP %d, %u bytes, etag #%08x)", face_probe_name(p), head.status,
              (unsigned)(head.status == 206 ? head.total : head.content_length), (unsigned)face_etag_tag(head.etag));
-    bool ok = p != FACE_PROBE_FAILED;
+    bool ok = p != FACE_PROBE_FAILED, avatar_failed = false;
     switch (p) {
     case FACE_PROBE_ABSENT:
         set_last("%s", "no picture on the VM yet");
         finish_set(false, "not_found", "workspace/devices/<node_id>/face.jpg isn't there", 0, 0, 0);
+        if (!from_face) {
+            ok = avatar_look();   /* a face.jpg stored before stays */
+            avatar_failed = !ok;
+        }
         break;
     case FACE_PROBE_SAME:
         set_last("%s", refused_again ? "the file on the VM was refused" : "up to date");
@@ -826,11 +1058,11 @@ static void face_look(bool forced)
     case FACE_PROBE_CHANGED: {
         uint32_t len = 0;
         int w = 0, h = 0;
-        const char *err = fetch_store(&head, &len, &w, &h);
+        const char *err = fetch_store(&head, s_path, false, &len, &w, &h);
         if (err) {
             ESP_LOGW(TAG, "not stored: %s", err);
             set_last("not stored: %s", err);
-            ok = strncmp(err, "PNG", 3) == 0 || strncmp(err, "WebP", 4) == 0 || strstr(err, "JPEG") != NULL;
+            ok = refused_image(err);
             if (ok) {
                 snprintf(s_refused, sizeof(s_refused), "%s", head.etag);
             }
@@ -847,12 +1079,16 @@ static void face_look(bool forced)
         break;
     }
     face_sched_on_look(&s_sched, ok, now_us());
+    if (avatar_failed) {
+        face_sched_unhold(&s_sched);   /* retried later, never keeping the session open for it */
+    }
 }
 
 static void face_forget_now(void)
 {
     taskENTER_CRITICAL(&s_mux);
     s_have = false;
+    s_from_avatar = false;
     memset(&s_rec, 0, sizeof(s_rec));
     s_name[0] = '\0';
     s_pick = FACE_PICK_UNSET;
@@ -1019,20 +1255,71 @@ static void face_worker(void *arg)
     taskEXIT_CRITICAL(&s_mux);
     ESP_LOGI(TAG, "worker done in %u ms: stack %u of %u B used; internal free %u B before it, %u B lowest during",
              ms, used, (unsigned)FACE_WORKER_STACK, before, (unsigned)low);
+#if CONFIG_MUSE_STACKS_IN_PSRAM
+    atomic_store(&s_w_done, true);
+    vTaskSuspend(NULL);   /* deleted from outside (face_reap): a static task that deletes itself can't be freed safely */
+#else
     vTaskDelete(NULL);
+#endif
 }
+
+#if CONFIG_MUSE_STACKS_IN_PSRAM
+/* The last run's task, once it has suspended itself: deleted (not running,
+ * so at once) and its control block freed. True when none is left. */
+static bool face_reap(void)
+{
+    if (!s_w_task) {
+        return true;
+    }
+    if (!atomic_load(&s_w_done) || eTaskGetState(s_w_task) != eSuspended) {
+        return false;
+    }
+    vTaskDelete(s_w_task);
+    heap_caps_free(s_w_tcb);
+    s_w_task = NULL;
+    s_w_tcb = NULL;
+    atomic_store(&s_w_done, false);
+    return true;
+}
+
+static bool face_worker_start(void)
+{
+    if (!s_w_stack) {
+        s_w_stack = heap_caps_malloc(FACE_WORKER_STACK, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);   /* kept */
+    }
+    s_w_tcb = heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    s_w_task = s_w_stack && s_w_tcb
+                   ? xTaskCreateStatic(face_worker, "mg_face", FACE_WORKER_STACK, NULL, 2, s_w_stack, s_w_tcb)
+                   : NULL;
+    if (!s_w_task) {
+        heap_caps_free(s_w_tcb);
+        s_w_tcb = NULL;
+    }
+    return s_w_task != NULL;
+}
+#else
+static bool face_reap(void)
+{
+    return true;
+}
+
+static bool face_worker_start(void)
+{
+    return xTaskCreate(face_worker, "mg_face", FACE_WORKER_STACK, NULL, 2, NULL) == pdPASS;
+}
+#endif
 
 /* Starts the worker if work is due and none runs (any task; never blocks). */
 static void face_kick(void)
 {
-    if (!atomic_load(&s_enabled) || atomic_load(&s_running)) {
-        return;
+    if (!face_reap() || !atomic_load(&s_enabled) || atomic_load(&s_running)) {
+        return;   /* the last run's task not gone yet: the next tick */
     }
     if (!face_work_due(noise_ctrl_is_connected(), now_us())) {
         return;
     }
     size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (face_busy_elsewhere() || largest < FACE_WORKER_STACK + FACE_WORKER_HEADROOM) {
+    if (face_busy_elsewhere() || largest < FACE_WORKER_INTERNAL + FACE_WORKER_HEADROOM) {
         taskENTER_CRITICAL(&s_mux);
         s_w_deferred++;
         taskEXIT_CRITICAL(&s_mux);
@@ -1046,7 +1333,7 @@ static void face_kick(void)
     taskENTER_CRITICAL(&s_mux);
     s_w_int_before = (unsigned)before;
     taskEXIT_CRITICAL(&s_mux);
-    if (xTaskCreate(face_worker, "mg_face", FACE_WORKER_STACK, NULL, 2, NULL) != pdPASS) {
+    if (!face_worker_start()) {
         atomic_store(&s_running, false);
         ESP_LOGW(TAG, "worker not started (no memory); trying again later");
     }
@@ -1101,6 +1388,9 @@ void mg_face_tick(void)
     int64_t now = now_us();
     taskENTER_CRITICAL(&s_mux);
     if (open && !s_was_open) {
+        if (s_loaded && (!s_have || s_from_avatar)) {
+            face_sched_open(&s_sched, now);   /* no face.jpg: one look per open, never holding the session */
+        }
         face_sched_on_session(&s_sched, ++s_gen, now);   /* a look owed goes now */
     }
     s_was_open = open;
@@ -1245,6 +1535,7 @@ bool mg_face_console(const char *line)
     if (!strcmp(line, "face?")) {
         taskENTER_CRITICAL(&s_mux);
         bool have = s_have;
+        bool from_avatar = s_from_avatar;
         unsigned len = have ? s_rec.jpeg_len : 0;
         unsigned tag = have ? face_etag_tag(s_rec.etag) : 0;
         int w = have ? s_rec.width : 0, h = have ? s_rec.height : 0;
@@ -1262,11 +1553,12 @@ bool mg_face_console(const char *line)
          * the last one's stack use, internal free before and lowest during
          * it, its time, and starts put off (a call, a stream, short RAM). */
         snprintf(line_out, sizeof(line_out),
-                 "face pick=%s size=%s shown=%d stored=%d bytes=%u pic=%dx%d etag=#%08x name=%s session=%d "
+                 "face pick=%s size=%s shown=%d stored=%d src=%s bytes=%u pic=%dx%d etag=#%08x name=%s session=%d "
                  "next=%llds cap=%u int=%u/%u worker=%s runs=%u stack=%u/%u int_before=%u int_low=%u ms=%u "
                  "deferred=%u last=%s",
                  pick == FACE_PICK_AVATAR ? "avatar" : pick == FACE_PICK_PIXEL ? "pixel" : "unset",
-                 face_size_name(size), s_shown, have, len, w, h, tag, named ? "known" : "default",
+                 face_size_name(size), s_shown, have, !have ? "-" : from_avatar ? "avatar" : "face.jpg", len, w, h, tag,
+                 named ? "known" : "default",
                  noise_ctrl_is_connected(),
                  next ? (long long)((next - now_us()) / 1000000) : -1LL, (unsigned)s_cap, (unsigned)int_free(),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),

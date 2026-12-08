@@ -74,7 +74,7 @@ bool owner_data_short_of_room(void);
  * Always false without the avatar (or with apps, whose store wipes them live). */
 bool owner_data_restart_owed(void);
 
-#if CONFIG_MUSE_AVATAR_SYNC && !CONFIG_MUSE_WASM_APPS
+#if (CONFIG_MUSE_AVATAR_SYNC || CONFIG_MUSE_PIXEL_AVATAR) && !CONFIG_MUSE_WASM_APPS
 /* True while the avatar may not mount or read "files": from a forget until the next boot, and during a boot's
  * wipe until it is blank and unmarked. */
 bool owner_data_files_busy(void);

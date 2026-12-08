@@ -55,6 +55,9 @@ size_t heap_caps_get_free_size(unsigned caps);
 int64_t esp_timer_get_time(void);
 void vTaskDelay(unsigned ticks);
 void vTaskDeleteWithCaps(TaskHandle_t task);
+void vTaskDelete(TaskHandle_t task);
+#define tskNO_AFFINITY 0x7fffffff
+int xTaskCreatePinnedToCore(void (*fn)(void *),const char *name,unsigned stack,void *arg,unsigned priority,TaskHandle_t *task,int core);
 int xTaskCreateWithCaps(void (*fn)(void *),const char *name,unsigned stack,void *arg,unsigned priority,TaskHandle_t *task,unsigned caps);
 bool config_is_provisioned(void);
 bool config_setup_complete(void);
@@ -115,7 +118,7 @@ static pthread_cond_t hook_cond=PTHREAD_COND_INITIALIZER;
 static int armed_hook,hit_hook;
 static bool release_hook;
 static atomic_int lock_attempts,allocations,fail_malloc,fail_owner,fail_model,fail_fsync,fail_rename,fail_mount,fail_start,fail_mutex;
-static atomic_int start_attempts,image_refs,export_headers,export_ends,export_chunks,wifi_calls,config_writes;
+static atomic_int start_attempts,image_refs,export_headers,export_ends,export_chunks,wifi_sets,config_writes;
 static atomic_bool paired=true,setup=true,personal=true,style=true,wifi_on=true;
 static atomic_int_fast64_t clock_us;
 static _Thread_local unsigned guard_depth;
@@ -167,6 +170,10 @@ size_t heap_caps_get_free_size(unsigned caps) {(void)caps;return 16*1024*1024;}
 int64_t esp_timer_get_time(void) {return atomic_load(&clock_us);}
 void vTaskDelay(unsigned n) {assert(!guard_depth);atomic_fetch_add(&clock_us,(int64_t)n*1000);if(one_worker && n>=1000)pthread_exit(NULL);sched_yield();}
 void vTaskDeleteWithCaps(TaskHandle_t task) {assert(!task && !guard_depth);}
+void vTaskDelete(TaskHandle_t task) {assert(!task && !guard_depth);}
+int xTaskCreatePinnedToCore(void (*fn)(void *),const char *name,unsigned stack,void *arg,unsigned priority,TaskHandle_t *task,int core) {
+    assert(!guard_depth);(void)fn;(void)name;(void)stack;(void)arg;(void)priority;(void)task;(void)core;return pdPASS;
+}
 int xTaskCreateWithCaps(void (*fn)(void *),const char *name,unsigned stack,void *arg,unsigned priority,TaskHandle_t *task,unsigned caps) {
     assert(!guard_depth);(void)stack;(void)arg;(void)priority;(void)task;assert(caps&MALLOC_CAP_INTERNAL);
     if(!strcmp(name,"pixel_avatar")) {atomic_fetch_add(&start_attempts,1);if(take_failure(&fail_start))return 0;queued_worker=fn;}
@@ -180,10 +187,11 @@ config_key_lookup_t config_key_lookup(const char *key) {(void)key;return CONFIG_
 static atomic_bool test_offline;
 static atomic_uint test_flag_writes,owner_reads;
 static _Atomic(const char *) connected_vm="";   /* avatar_vm: the VM last connected to */
+static _Atomic(const char *) credential="synthetic-credential";   /* refresh_token: rotates */
 bool config_get_str(const char *key,char *out,size_t cap) {
     assert(!guard_depth);
     if(!strcmp(key,"refresh_token"))atomic_fetch_add(&owner_reads,1);
-    const char *value=!strcmp(key,"avatar_vm")?atomic_load(&connected_vm):!strcmp(key,"refresh_token")?"synthetic-credential":!strcmp(key,"node_id")?"synthetic-node":!strcmp(key,"pixel_style")?(atomic_load(&style)?"1":"0"):!strcmp(key,"pix_test_off")?(atomic_load(&test_offline)?"1":"0"):"";
+    const char *value=!strcmp(key,"avatar_vm")?atomic_load(&connected_vm):!strcmp(key,"refresh_token")?atomic_load(&credential):!strcmp(key,"node_id")?"synthetic-node":!strcmp(key,"pixel_style")?(atomic_load(&style)?"1":"0"):!strcmp(key,"pix_test_off")?(atomic_load(&test_offline)?"1":"0"):"";
     assert(strlen(value)<cap);strcpy(out,value);return true;
 }
 bool config_set_str(const char *key,const char *value) {
@@ -194,7 +202,7 @@ bool config_set_str(const char *key,const char *value) {
 void muse_settings_hatch_host(char *out) {strcpy(out,"synthetic-host");}
 void muse_settings_hatch_vm(char *out) {out[0]=0;}
 void muse_settings_hatch_token(char *out) {out[0]=0;}
-void muse_settings_set_wifi_on(bool on) {assert(!guard_depth);atomic_store(&wifi_on,on);atomic_fetch_add(&wifi_calls,1);}
+void muse_settings_set_wifi_on(bool on) {assert(!guard_depth);atomic_store(&wifi_on,on);atomic_fetch_add(&wifi_sets,1);}
 muse_mode_t muse_state_mode(float *t) {(void)t;return MUSE_MODE_IDLE;}
 bool muse_voice_in_call(void) {return false;}
 void muse_state_set_asleep(bool on) {(void)on;}
@@ -239,6 +247,14 @@ int test_printf(const char *format,...) {
     if(!strcmp(text,"@pixel_end\n"))atomic_fetch_add(&export_ends,1);
     strcpy(last_control,text);return n;
 }
+#if !CONFIG_MUSE_AVATAR_SYNC
+/* The avatar face's side (mg_face.c): the stored picture and its key. */
+static atomic_int face_identity_asks;
+uint16_t *mg_face_pixel_picture(int *w,int *h,uint8_t key[32]) {
+    uint16_t *p=malloc(sizeof(image_pixels));assert(p);memcpy(p,image_pixels,sizeof(image_pixels));memcpy(key,key_a,32);*w=*h=32;return p;
+}
+void mg_face_pixel_identity(void) {assert(!guard_depth);atomic_fetch_add(&face_identity_asks,1);muse_pixel_avatar_identity(key_a);}
+#endif
 static void read_asset(const char *path,uint8_t **out,size_t *size) {FILE *f=fopen(path,"rb");assert(f && !fseek(f,0,SEEK_END));long n=ftell(f);assert(n>64 && n<65536);rewind(f);*out=malloc((size_t)n);assert(*out && fread(*out,1,(size_t)n,f)==(size_t)n);fclose(f);*size=(size_t)n;}
 static void disk_is(const uint8_t *wanted) {FILE *f=fopen(PIXEL_FILE,"rb");assert(f);uint8_t header[48];assert(fread(header,1,48,f)==48);uint8_t *b=malloc(asset_size);assert(b && fread(b,1,asset_size,f)==asset_size && fgetc(f)==EOF);assert(!memcmp(b,wanted,asset_size));free(b);fclose(f);}
 static void live_is(const uint8_t *wanted) {const muse_pixel_avatar_t *p=muse_pixel_avatar_acquire();assert(p && p->pack.size==asset_size && !memcmp(p->pack.data,wanted,asset_size));muse_pixel_avatar_release(p);}
@@ -283,14 +299,27 @@ int main(int argc,char **argv) {
             atomic_store(&clock_us,3000000);atomic_store(&fail_model,1);worker_step(&state);assert(!s_model);
             atomic_store(&clock_us,7000000);worker_step(&state);live_is(asset_a);assert(!s_have_identity);
         }
+#if !CONFIG_MUSE_AVATAR_SYNC
+    } else if(!strcmp(which,"face_rotation")) {
+        /* No avatar sync: the stored face is the source. A token rotation forgets its key;
+         * the worker asks mg_face.c for it again, and the export works with the same face. */
+        muse_pixel_avatar_start();muse_pixel_avatar_identity(key_a);worker_state_t state={1,0};worker_step(&state);
+        assert(s_have_owner && s_have_identity);export_image(NULL);assert(atomic_load(&export_ends)==1);
+        atomic_store(&credential,"rotated-credential");muse_pixel_avatar_invalidate();worker_step(&state);
+        assert(s_have_owner && !s_have_identity);
+        export_image(NULL);assert(atomic_load(&export_ends)==1);   /* nothing to export until the key is back */
+        worker_step(&state);assert(atomic_load(&face_identity_asks)==1 && s_have_identity);
+        export_image(NULL);assert(atomic_load(&export_ends)==2 && strstr(last_header,"source_key"));
+        assert(muse_pixel_avatar_console("pixel.assets") && !strncmp(last_control,"@pixel_assets ",14));
+#endif
     } else if(!strcmp(which,"diagnostic")) {
 #if CONFIG_LV_USE_SNAPSHOT
         assert(muse_pixel_avatar_console("pixel.test_wifi=0"));assert(!atomic_load(&wifi_on));assert(!strcmp(last_control,"@pixel_test_wifi ok\n"));
         assert(muse_pixel_avatar_test_boot_offline());
-        assert(muse_pixel_avatar_console("pixel.test_wifi=1"));assert(atomic_load(&wifi_on) && atomic_load(&wifi_calls)==2);
+        assert(muse_pixel_avatar_console("pixel.test_wifi=1"));assert(atomic_load(&wifi_on) && atomic_load(&wifi_sets)==2);
         assert(!muse_pixel_avatar_test_boot_offline() && atomic_load(&test_flag_writes)==2);
 #else
-        assert(!muse_pixel_avatar_console("pixel.test_wifi=0"));assert(!muse_pixel_avatar_console("pixel.test_wifi=1"));assert(!atomic_load(&wifi_calls) && !atomic_load(&test_flag_writes));
+        assert(!muse_pixel_avatar_console("pixel.test_wifi=0"));assert(!muse_pixel_avatar_console("pixel.test_wifi=1"));assert(!atomic_load(&wifi_sets) && !atomic_load(&test_flag_writes));
 #endif
         assert(!atomic_load(&config_writes));
     } else {
@@ -438,7 +467,7 @@ class PixelBackend(unittest.TestCase):
         cls.executables = {}
         for snapshot in (0, 1):
             (cls.stage / 'sdkconfig.h').write_text(
-                '#define CONFIG_MUSE_PIXEL_AVATAR 1\n#define CONFIG_MUSE_AVATAR_ANIMATIONS 1\n'
+                '#define CONFIG_MUSE_AVATAR_SYNC 1\n#define CONFIG_MUSE_PIXEL_AVATAR 1\n#define CONFIG_MUSE_AVATAR_ANIMATIONS 1\n'
                 f'#define CONFIG_LV_USE_SNAPSHOT {snapshot}\n')
             exe = cls.stage / f'backend-test-{snapshot}'
             built = subprocess.run([
@@ -451,6 +480,20 @@ class PixelBackend(unittest.TestCase):
             if built.returncode:
                 raise AssertionError(built.stdout + built.stderr)
             cls.executables[snapshot] = exe
+        # No avatar sync: the avatar face's stored picture is the source (mg_face.h's side faked).
+        (cls.stage / 'mg_face.h').write_text('#include "fakes.h"\nuint16_t *mg_face_pixel_picture(int *w,int *h,uint8_t key[32]);\nvoid mg_face_pixel_identity(void);\n')
+        (cls.stage / 'sdkconfig.h').write_text('#define CONFIG_MUSE_PIXEL_AVATAR 1\n#define CONFIG_LV_USE_SNAPSHOT 0\n')
+        exe = cls.stage / 'backend-test-face'
+        built = subprocess.run([
+            *shlex.split(os.environ.get('CC', 'cc')), '-std=c11', '-D_POSIX_C_SOURCE=200809L',
+            '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
+            '-ffunction-sections', '-fdata-sections', *LINK_GC, '-fsanitize=address,undefined',
+            '-fno-omit-frame-pointer', '-pthread', '-I', str(cls.stage),
+            str(cls.stage / 'test.c'), str(MUSE / 'muse_pixel_art.c'), '-o', str(exe),
+        ], capture_output=True, text=True)
+        if built.returncode:
+            raise AssertionError(built.stdout + built.stderr)
+        cls.executables['face'] = exe
 
     def setUp(self):
         for name in ('pixel.dat', 'pixel.tmp'):
@@ -521,6 +564,9 @@ class PixelBackend(unittest.TestCase):
 
     def test_export_stops_after_owner_revocation(self):
         self.run_case('export_revoke')
+
+    def test_face_source_key_comes_back_after_a_token_rotation(self):
+        self.run_case('face_rotation', snapshot='face')
 
     def test_export_matching_immutable_image_completes(self):
         self.run_case('export_good')

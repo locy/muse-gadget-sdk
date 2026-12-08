@@ -874,8 +874,9 @@ call's `POST /voice/realtime` and `POST /voice/end-call`:
   range (or a `200` with the whole file), and it has to fit the frame bound
   below. `main/image_fetch.c` (`vm_get_range()`, for `display.show_image`)
   and `main/mg_face.c` (the avatar face, `CONFIG_MUSE_AVATAR_FACE`: off by
-  default, on in the BLE gadget overlays; it only reads its own face.jpg)
-  read VM files this way.
+  default, on in the BLE gadget overlays; it only reads its own face.jpg,
+  and while there's none, the Muse's own avatar from `/api/gadget/identity`
+  on the Gadget API) read VM files this way.
 - `POST /fs/upload`: writes a file, as a `multipart/form-data` body with the
   text fields `path` (required), `overwrite` (`true` or `1` replaces an
   existing file; otherwise it is kept) and `create_parent` (missing parent
@@ -1744,10 +1745,16 @@ its constants.
   (On one gadget the old stay-online rule
   gave 136 reopens in 8 h.) **Never a re-check of what the gadget has**, on
   every build, Wi-Fi included: the avatar face looks once at boot, at the
-  face's selection, at setup (its restart) and on face.set, never per open
-  or on a timer, picture or not (the W175's 404 every 60 s); a failed look
-  again at the next open (`mg_face_core.h`, `face_sched_t`). It never asks
-  Muse to make the picture. Nothing else re-fetches
+  face's selection, at setup (its restart) and on face.set, and once per
+  open only while there's no face.jpg (no picture yet, or the Muse's own
+  avatar standing in for it): three small requests (face.jpg's probe, the
+  identity, the avatar copy's probe) on a session that's open anyway, never
+  holding it, and none while a look is owed; never on a timer (the W175's
+  404 every 60 s). A failed look (no answer, a server error, a broken read
+  or store) again 30 s doubling to 5 min, at the next open
+  (`mg_face_core.h`, `face_sched_t`); one that failed past face.jpg (the
+  avatar's) doesn't hold the session for its retries. It never asks Muse to
+  make the picture. Nothing else re-fetches
   periodically: the picture test waits for its one invoke (2 min), and
   link.register goes once per session.
 - **The device session asks again while a task is active, and requests

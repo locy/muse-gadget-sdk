@@ -16,6 +16,9 @@
 #include "muse_settings.h"
 #include "muse_voice.h"
 #include "config_store.h"
+#if !CONFIG_MUSE_AVATAR_SYNC
+#include "mg_face.h"
+#endif
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "mbedtls/md.h"
@@ -32,10 +35,18 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if CONFIG_MUSE_AVATAR_SYNC
 /* Parent integration supplies this key from the caller's pinned still image,
  * not from mutable global identity state. The duplicate declaration also lets
  * a backend-only host harness use the interface before copying the new header. */
 extern bool muse_avatar_copy_image_key(const muse_avatar_image_t *image,uint8_t out[32]);
+/* The pack shows on the My Muse source only. */
+static bool pixel_source(void) {return muse_avatar_source()==MUSE_AVATAR_PERSONAL;}
+#else
+/* Without avatar sync the avatar face's stored picture is the source
+ * (mg_face.c keys it); the Watch face's Pixel choice shows the pack. */
+static bool pixel_source(void) {return true;}
+#endif
 
 #define PIXEL_FILE "/files/.muse-avatar-v1/pixel.dat"
 #define PIXEL_TMP "/files/.muse-avatar-v1/pixel.tmp"
@@ -45,15 +56,31 @@ extern bool muse_avatar_copy_image_key(const muse_avatar_image_t *image,uint8_t 
 #define RESERVE (1024*1024)
 #define OWNER_TEXT_MAX 4096
 #define CACHE_WAIT_MS 5000
+/* The worker never ends: its stack is PSRAM where flash writes keep the cache on (muse_stack.h). */
+#if CONFIG_MUSE_STACKS_IN_PSRAM
+#define WORKER_CAPS (MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT)
+#else
+#define WORKER_CAPS (MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)
+#endif
+
+/* State the spinlock guards lives in PSRAM where the build allows it; the
+ * spinlock, the atomics and the initialized words stay internal. */
+#if CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY
+#include "esp_attr.h"
+#define PIXEL_PSRAM EXT_RAM_BSS_ATTR
+#else
+#define PIXEL_PSRAM
+#endif
 
 typedef struct { muse_pixel_avatar_t view; uint8_t owner[32]; unsigned refs; } model_t;
 typedef enum { OWNER_INVALID, OWNER_VALID, OWNER_UNAVAILABLE } owner_result_t;
 typedef struct { unsigned delay_s; int64_t next; } worker_state_t;
 static portMUX_TYPE s_guard=portMUX_INITIALIZER_UNLOCKED;
-static model_t *s_model;
-static uint8_t s_owner[32],s_identity[32];
-static bool s_have_owner,s_owner_known,s_have_identity,s_identity_required,s_clear_pending;
-static unsigned s_epoch=1,s_clear_epoch;
+static model_t *s_model PIXEL_PSRAM;
+static uint8_t s_owner[32] PIXEL_PSRAM,s_identity[32] PIXEL_PSRAM;
+static bool s_have_owner PIXEL_PSRAM,s_owner_known PIXEL_PSRAM,s_have_identity PIXEL_PSRAM,
+    s_identity_required PIXEL_PSRAM,s_clear_pending PIXEL_PSRAM;
+static unsigned s_epoch=1,s_clear_epoch PIXEL_PSRAM;
 static _Atomic(SemaphoreHandle_t) s_cache_mutex;
 static atomic_uint s_revision;
 static atomic_bool s_selected,s_ready,s_running,s_exporting;
@@ -61,11 +88,11 @@ static atomic_uint s_jobs,s_cache_loads,s_installs;
 static atomic_uint s_start_delay=1;
 static atomic_int_fast64_t s_start_after;
 static _Atomic(const char *) s_status="Not installed";
-static uint8_t *s_upload;
-static size_t s_upload_size,s_upload_offset;
-static uint8_t s_upload_owner[32],s_upload_identity[32];
-static unsigned s_upload_epoch;
-static int64_t s_upload_deadline;
+static uint8_t *s_upload PIXEL_PSRAM;
+static size_t s_upload_size PIXEL_PSRAM,s_upload_offset PIXEL_PSRAM;
+static uint8_t s_upload_owner[32] PIXEL_PSRAM,s_upload_identity[32] PIXEL_PSRAM;
+static unsigned s_upload_epoch PIXEL_PSRAM;
+static int64_t s_upload_deadline PIXEL_PSRAM;
 static atomic_flag s_upload_guard=ATOMIC_FLAG_INIT;
 static void upload_lock(void) {while(atomic_flag_test_and_set(&s_upload_guard))vTaskDelay(1);}
 static void upload_unlock(void) {atomic_flag_clear(&s_upload_guard);}
@@ -153,7 +180,7 @@ static bool matches_locked(const model_t *model) {
 }
 static bool context_locked(unsigned epoch,const uint8_t owner[32]) {
     return epoch==s_epoch && !s_clear_pending && s_have_owner && !memcmp(owner,s_owner,32) &&
-        muse_avatar_source()==MUSE_AVATAR_PERSONAL;
+        pixel_source();
 }
 /* Cache mutex is held, but invalidation can revoke visibility immediately.
  * Validation and pointer replacement are one operation under s_guard. */
@@ -166,9 +193,9 @@ static bool publish_current(model_t *model,unsigned epoch,bool install) {
     release_model(old);return ok;
 }
 const muse_pixel_avatar_t *muse_pixel_avatar_acquire(void) {
-    if(!atomic_load(&s_selected) || muse_avatar_source()!=MUSE_AVATAR_PERSONAL)return NULL;
+    if(!atomic_load(&s_selected) || !pixel_source())return NULL;
     portENTER_CRITICAL(&s_guard);
-    model_t *model=atomic_load(&s_selected) && muse_avatar_source()==MUSE_AVATAR_PERSONAL && matches_locked(s_model)?s_model:NULL;
+    model_t *model=atomic_load(&s_selected) && pixel_source() && matches_locked(s_model)?s_model:NULL;
     if(model)model->refs++;
     portEXIT_CRITICAL(&s_guard);return model?&model->view:NULL;
 }
@@ -275,11 +302,17 @@ static bool remove_cache_file(const char *path) {return !unlink(path) || errno==
 /* A single production iteration is also exercised by a fake scheduler in host
  * tests. It is not a test-only implementation or an alternate restore path. */
 static void worker_step(worker_state_t *state) {
+#if !CONFIG_MUSE_AVATAR_SYNC
+    /* An owner change (a token rotation) forgot the face's key: mg_face.c
+     * publishes it again from the stored picture. */
+    portENTER_CRITICAL(&s_guard);bool forgot=s_have_owner && !s_have_identity && !s_clear_pending;portEXIT_CRITICAL(&s_guard);
+    if(forgot)mg_face_pixel_identity();
+#endif
     /* Pixel style not shown (off, or the Built-in source) and the owner known: no
      * owner reads until a job asks for one (selecting it, an owner change, a
      * clear). An owner not known yet (a probe that failed) is probed again. */
     portENTER_CRITICAL(&s_guard);bool settled=s_have_owner && !s_clear_pending;portEXIT_CRITICAL(&s_guard);
-    if(settled && !atomic_load(&s_jobs) && (!atomic_load(&s_selected) || muse_avatar_source()!=MUSE_AVATAR_PERSONAL))return;
+    if(settled && !atomic_load(&s_jobs) && (!atomic_load(&s_selected) || !pixel_source()))return;
     portENTER_CRITICAL(&s_guard);
     unsigned jobs=atomic_exchange(&s_jobs,0),probe_epoch=s_epoch,clear_epoch=s_clear_epoch;
     portEXIT_CRITICAL(&s_guard);
@@ -312,8 +345,8 @@ static void worker_step(worker_state_t *state) {
     }
     unsigned epoch=s_epoch;
     bool loaded=matches_locked(s_model);
-    bool can_load=s_have_owner && !s_clear_pending && atomic_load(&s_selected) && muse_avatar_source()==MUSE_AVATAR_PERSONAL;
-    if(!atomic_load(&s_selected) || muse_avatar_source()!=MUSE_AVATAR_PERSONAL) {
+    bool can_load=s_have_owner && !s_clear_pending && atomic_load(&s_selected) && pixel_source();
+    if(!atomic_load(&s_selected) || !pixel_source()) {
         if(!old)old=replace_locked(NULL);
         loaded=false;
     }
@@ -345,26 +378,48 @@ static void expire_upload(void) {
         upload_unlock();
     }
 }
+static atomic_uint s_steps;
 static void worker(void *arg) {
     (void)arg;worker_state_t state={1,0};
     for(;;) {
         worker_step(&state);
+        atomic_fetch_add(&s_steps,1);
         expire_upload();
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }
+#if CONFIG_MUSE_AVATAR_SYNC
+static bool worker_wanted(void) {return true;}
+static void demand(void) {}
+#else
+/* Without avatar sync the worker (its control block internal) starts only
+ * once there's work: the pack shown, a clear, or a pixel console command. */
+static atomic_bool s_wanted;
+static bool worker_wanted(void) {
+    return atomic_load(&s_selected) || atomic_load(&s_wanted) || (atomic_load(&s_jobs)&JOB_CLEAR);
+}
+/* A pixel command: the worker started, and its first pass (the owner, the
+ * face's key) waited for, up to 3 s. */
+static void demand(void) {
+    bool started=atomic_load(&s_running);
+    atomic_store(&s_wanted,true);
+    if(started)return;
+    unsigned steps=atomic_load(&s_steps);kick();
+    for(unsigned i=0;i<60 && atomic_load(&s_running) && atomic_load(&s_steps)==steps;i++)vTaskDelay(pdMS_TO_TICKS(50));
+}
+#endif
 static void kick(void) {
-    if(!atomic_load(&s_ready) || esp_timer_get_time()<atomic_load(&s_start_after))return;
+    if(!atomic_load(&s_ready) || !worker_wanted() || esp_timer_get_time()<atomic_load(&s_start_after))return;
     bool expected=false;
     if(!atomic_compare_exchange_strong(&s_running,&expected,true))return;
-    if(xTaskCreateWithCaps(worker,"pixel_avatar",6144,NULL,2,NULL,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)!=pdPASS) {
+    if(xTaskCreateWithCaps(worker,"pixel_avatar",6144,NULL,2,NULL,WORKER_CAPS)!=pdPASS) {
         unsigned delay=atomic_load(&s_start_delay);
         atomic_store(&s_start_after,esp_timer_get_time()+(int64_t)delay*1000000);
         atomic_store(&s_start_delay,delay<15?delay*2:30);
         atomic_store(&s_running,false);atomic_store(&s_status,"No memory");
     } else {atomic_store(&s_start_delay,1);atomic_store(&s_start_after,0);}
 }
-bool muse_pixel_avatar_poll(void) {kick();return atomic_load(&s_ready) && !atomic_load(&s_running);}
+bool muse_pixel_avatar_poll(void) {kick();return atomic_load(&s_ready) && !atomic_load(&s_running) && worker_wanted();}
 void muse_pixel_avatar_start(void) {
     char selected[8]={0};config_get_str("pixel_style",selected,sizeof(selected));
     atomic_store(&s_selected,!strcmp(selected,"1"));atomic_store(&s_ready,true);kick();
@@ -393,7 +448,7 @@ static void status(void) {
 static bool begin(size_t size,const uint8_t source[32]) {
     upload_lock();upload_release();
     portENTER_CRITICAL(&s_guard);
-    bool ok=!s_clear_pending && s_have_owner && s_have_identity && muse_avatar_source()==MUSE_AVATAR_PERSONAL && !memcmp(source,s_identity,32);
+    bool ok=!s_clear_pending && s_have_owner && s_have_identity && pixel_source() && !memcmp(source,s_identity,32);
     if(ok) {s_upload_epoch=s_epoch;memcpy(s_upload_owner,s_owner,32);memcpy(s_upload_identity,s_identity,32);}
     portEXIT_CRITICAL(&s_guard);
     ok=ok && size>=64 && size<=MUSE_PIXEL_PACK_MAX && !busy() && muse_avatar_files_mount() &&
@@ -429,19 +484,26 @@ static bool commit(void) {
 static bool export_current(unsigned epoch,const uint8_t key[32]) {
     portENTER_CRITICAL(&s_guard);
     bool ok=epoch==s_epoch && !s_clear_pending && s_have_owner && s_have_identity && !memcmp(key,s_identity,32) &&
-        muse_avatar_source()==MUSE_AVATAR_PERSONAL;
+        pixel_source();
     portEXIT_CRITICAL(&s_guard);return ok;
 }
 static void export_image(void *arg) {
     (void)arg;
     portENTER_CRITICAL(&s_guard);unsigned epoch=s_epoch;portEXIT_CRITICAL(&s_guard);
-    const muse_avatar_image_t *image=muse_avatar_acquire();uint8_t identity[32];
-    bool ok=image && image->data.pixels && muse_avatar_copy_image_key(image,identity) && export_current(epoch,identity) &&
-        image->data.width>=1 && image->data.height>=1 && image->data.width<=MUSE_AVATAR_MAX_EDGE && image->data.height<=MUSE_AVATAR_MAX_EDGE;
+    uint8_t identity[32];int width=0,height=0;
+#if CONFIG_MUSE_AVATAR_SYNC
+    const muse_avatar_image_t *image=muse_avatar_acquire();
+    const uint16_t *pixels=image && muse_avatar_copy_image_key(image,identity)?image->data.pixels:NULL;
+    if(pixels) {width=image->data.width;height=image->data.height;}
+#else
+    uint16_t *pixels=mg_face_pixel_picture(&width,&height,identity);
+#endif
+    bool ok=pixels && export_current(epoch,identity) &&
+        width>=1 && height>=1 && width<=MUSE_AVATAR_MAX_EDGE && height<=MUSE_AVATAR_MAX_EDGE;
     if(!ok)printf("@pixel_export_error unavailable\n");
     else {
-        size_t rgb_size=(size_t)image->data.width*image->data.height*2;
-        const uint8_t *bytes=(const uint8_t *)image->data.pixels,*available_alpha=NULL;
+        size_t rgb_size=(size_t)width*height*2;
+        const uint8_t *bytes=(const uint8_t *)pixels,*available_alpha=NULL;
 #if CONFIG_MUSE_AVATAR_WHITE_MATTE
         available_alpha=muse_avatar_image_alpha(image);
 #endif
@@ -450,7 +512,7 @@ static void export_image(void *arg) {
         uint32_t crc=muse_pixel_pack_crc(bytes,rgb_size);
         if(alpha)crc=muse_pixel_crc_append(crc,alpha,alpha_size);
         char key[65];for(unsigned i=0;i<32;i++)snprintf(key+2*i,3,"%02x",identity[i]);
-        printf("@pixel_image {\"width\":%d,\"height\":%d,\"bytes\":%u,\"alpha_bytes\":%u,\"alpha_available\":%s,\"crc\":%u,\"source_key\":\"%s\"}\n",image->data.width,image->data.height,(unsigned)size,(unsigned)alpha_size,available_alpha?"true":"false",(unsigned)crc,key);
+        printf("@pixel_image {\"width\":%d,\"height\":%d,\"bytes\":%u,\"alpha_bytes\":%u,\"alpha_available\":%s,\"crc\":%u,\"source_key\":\"%s\"}\n",width,height,(unsigned)size,(unsigned)alpha_size,available_alpha?"true":"false",(unsigned)crc,key);
         for(size_t off=0;off<size;off+=144) {
             if(!export_current(epoch,identity)) {ok=false;break;}
             size_t n=size-off;if(n>144)n=144;uint8_t chunk[144];size_t copied=0;
@@ -463,7 +525,12 @@ static void export_image(void *arg) {
         if(ok && export_current(epoch,identity))printf("@pixel_end\n");
         else printf("@pixel_export_error context_changed\n");
     }
-    muse_avatar_release(image);fflush(stdout);atomic_store(&s_exporting,false);vTaskDeleteWithCaps(NULL);
+#if CONFIG_MUSE_AVATAR_SYNC
+    muse_avatar_release(image);
+#else
+    free(pixels);
+#endif
+    fflush(stdout);atomic_store(&s_exporting,false);vTaskDelete(NULL);
 }
 #if CONFIG_LV_USE_SNAPSHOT
 bool muse_pixel_avatar_test_boot_offline(void) {
@@ -472,6 +539,12 @@ bool muse_pixel_avatar_test_boot_offline(void) {
 }
 #endif
 bool muse_pixel_avatar_console(const char *line) {
+#if !CONFIG_MUSE_AVATAR_SYNC
+    /* tools/muse/pixel_avatar.py asks this first: the avatar face's picture, opaque. */
+    if(!strcmp(line,"avatar")) {printf("@avatar {\"source\":\"face\",\"alpha\":false,\"alpha_export\":true}\n");return true;}
+#endif
+    if(strncmp(line,"pixel",5))return false;
+    demand();
     if(!strcmp(line,"pixel")) {status();return true;}
 #if CONFIG_LV_USE_SNAPSHOT
     if(!strcmp(line,"pixel.test_wifi=0") || !strcmp(line,"pixel.test_wifi=1")) {
@@ -510,7 +583,7 @@ bool muse_pixel_avatar_console(const char *line) {
     }
     if(!strcmp(line,"pixel.assets")) {
         portENTER_CRITICAL(&s_guard);bool have=s_have_owner && s_have_identity && !s_clear_pending;uint8_t key[32];if(have)memcpy(key,s_identity,32);portEXIT_CRITICAL(&s_guard);
-        if(have && muse_avatar_source()==MUSE_AVATAR_PERSONAL) {char hex[65];for(unsigned i=0;i<32;i++)snprintf(hex+2*i,3,"%02x",key[i]);printf("@pixel_assets {\"source_key\":\"%s\"}\n",hex);}
+        if(have && pixel_source()) {char hex[65];for(unsigned i=0;i<32;i++)snprintf(hex+2*i,3,"%02x",key[i]);printf("@pixel_assets {\"source_key\":\"%s\"}\n",hex);}
         else printf("@pixel_export_error identity_unavailable\n");
         return true;
     }
@@ -519,7 +592,9 @@ bool muse_pixel_avatar_console(const char *line) {
         bool expected=false;
         if(!atomic_compare_exchange_strong(&s_exporting,&expected,true)) {printf("@pixel_export_error busy\n");return true;}
         muse_state_set_asleep(false);muse_state_poke();
-        if(xTaskCreateWithCaps(export_image,"pixel_export",4096,(void *)(uintptr_t)with_alpha,2,NULL,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT)!=pdPASS) {
+        /* A plain task (internal stack) that deletes itself: a WithCaps one would need ESP-IDF's
+         * cleanup task, which aborts when internal RAM is short. A second pixel.image is refused above. */
+        if(xTaskCreatePinnedToCore(export_image,"pixel_export",4096,(void *)(uintptr_t)with_alpha,2,NULL,tskNO_AFFINITY)!=pdPASS) {
             atomic_store(&s_exporting,false);printf("@pixel_export_error memory\n");
         }
         return true;
