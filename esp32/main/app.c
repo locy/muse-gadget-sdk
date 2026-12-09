@@ -74,6 +74,7 @@
 #include "wifi_voice.h"
 #include "nfc_commands.h"
 #include "timer_commands.h"
+#include "meowkit_features.h"
 #include "ble_server.h"
 #include "resetup_gap.h"
 #include "helper_task.h"
@@ -3751,6 +3752,9 @@ static cJSON *on_ws_command(
 #if CONFIG_MEOWKIT_TIMER
     if (timer_commands_handles(command)) {
         return timer_commands_handle(command, params);
+    }
+    if (strcmp(command, "device.features") == 0) {
+        return mk_features_command(params);
     }
 #endif
 #if CONFIG_MEOWKIT_NFC

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """MeowKit 的 Muse 語音回覆用 TTS：POST 文字（UTF-8 純文字），回傳 MP3 串流（EdgeTTS）。
 
-推播：POST /say（Bearer token）排進佇列，裝置用 GET /say/poll 長輪詢取走後唸出；
+推播：POST /say（Bearer token）排進佇列，裝置用 GET /say/poll（?wait=秒，0＝立刻回）取走後唸出；
 裝置在 NAT 後面、伺服器連不進去時也能用。
 
 用法：python tts_server.py [--host 0.0.0.0] [--port 8005] [--voice zh-TW-HsiaoChenNeural]
@@ -16,6 +16,7 @@ import asyncio
 import hmac
 import json
 import queue
+from urllib.parse import parse_qs, urlsplit
 import logging
 import os
 import sys
@@ -24,7 +25,7 @@ from logging.handlers import RotatingFileHandler
 
 import edge_tts
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 MAX_TEXT = 8000   # 位元組；Muse 一則回覆的文字上限是 32 KB，唸太長也沒意義
 SAY_MAX = 1000
 POLL_WAIT_S = 25
@@ -70,12 +71,16 @@ def make_handler(voice: str, say_token: str) -> type[BaseHTTPRequestHandler]:
             log.info("say queued (%d chars, %d waiting)", len(text), says.qsize())
             self._json(202, {"success": True, "waiting": says.qsize()})
 
-        def _say_poll(self) -> None:
+        def _say_poll(self, query: str) -> None:
             if not self._authorized():
                 self._fail(401, "unauthorized", "missing or wrong bearer token")
                 return
             try:
-                text = says.get(timeout=POLL_WAIT_S)
+                wait = min(max(float(parse_qs(query).get("wait", [POLL_WAIT_S])[0]), 0.0), POLL_WAIT_S)
+            except ValueError:
+                wait = POLL_WAIT_S
+            try:
+                text = says.get(timeout=wait) if wait else says.get_nowait()
             except queue.Empty:
                 self.send_response(204)
                 self.end_headers()
@@ -88,11 +93,15 @@ def make_handler(voice: str, say_token: str) -> type[BaseHTTPRequestHandler]:
             self.wfile.write(body)
 
         def log_message(self, fmt: str, *args: object) -> None:
-            log.info("%s %s", self.address_string(), fmt % args)
+            msg = fmt % args
+            if "/say/poll" in msg and '" 204 ' in msg:
+                return   # 裝置每 5 秒問一次，沒訊息的不記
+            log.info("%s %s", self.address_string(), msg)
 
         def do_GET(self) -> None:
-            if self.path == "/say/poll":
-                self._say_poll()
+            url = urlsplit(self.path)
+            if url.path == "/say/poll":
+                self._say_poll(url.query)
                 return
             if self.path != "/version":
                 self.send_error(404)

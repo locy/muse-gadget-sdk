@@ -122,7 +122,7 @@ EdgeTTS uses Microsoft Edge's online voice service, not a public API — check i
 
 For example, have the MeowKit say something when a Claude Code task finishes. There are two ways, both using the same token:
 
-1. **Through the TTS server** (recommended; works with the device behind NAT): the device long-polls `GET /say/poll` on the TTS server.
+1. **Through the TTS server** (recommended; works with the device behind NAT): the device asks the TTS server `GET /say/poll` every 5 s.
    ```bash
    curl -X POST -H "Authorization: Bearer $SAY_TOKEN" http://<tts-server>:8005/say --data-binary 'Task done'
    ```
@@ -133,6 +133,18 @@ Setting the token:
 - TTS server: set the `SAY_TOKEN` environment variable or pass `--say-token`.
 
 Both stay off without a token.
+
+### Feature switches (save internal RAM)
+
+They live in `/muse/features.txt` on the microSD. Switch them by voice (`device.features`) or over serial with `>features` and `>feature=name:0|1`; changes apply at once.
+
+| Name | Default | Internal RAM (measured) |
+|---|---|---|
+| `say_poll` | on | ~0 (asks every 5 s, no open connection) |
+| `say_direct` | off | ~2.7 KB (the device's own :8080 HTTP server) |
+| `gestures` | on | ~0.25 KB (face-down mute, shake to replay) |
+
+Muse needs about 16 KB of free DMA-capable internal RAM to send a command result, and it has about 20 KB after boot. Before turning `say_direct` on, check that `dma=` in the heartbeat log has room for it.
 
 ## Controls
 

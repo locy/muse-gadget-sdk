@@ -23,6 +23,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "esp_timer.h"
+#include "meowkit_features.h"
 #include "meowkit_tts.h"
 #include "muse_audio.h"
 #include "muse_settings.h"
@@ -385,7 +386,7 @@ static void monitor_tick(void)
     static bool s_muted;
     static int s_hits;
     float a[3];
-    if (!s_imu || !read_acc(a)) return;
+    if (!s_imu || (!s_muted && !mk_feature("gestures")) || !read_acc(a)) return;   /* 靜音中關掉也要能恢復 */
     int64_t now = esp_timer_get_time();
     if (a[2] < -0.8f) {   /* 螢幕朝下 */
         s_up_since = 0;

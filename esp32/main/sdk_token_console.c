@@ -26,6 +26,7 @@
 #include <ctype.h>
 #include "imu_commands.h"
 #include "meowkit_tts.h"
+#include "meowkit_features.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -238,6 +239,7 @@ bool sdk_token_console_command(const char *line) {
         printf("@say %s\n", meowkit_say(line + 4) ? "ok" : "error");
         return true;
     }
+    if (mk_features_console(line)) return true;
     if (!strcmp(line, "replay")) {
         printf("@replay %s\n", meowkit_replay_last() ? "ok" : "none");
         return true;

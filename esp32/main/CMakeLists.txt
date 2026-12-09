@@ -25,6 +25,7 @@ set(GADGET_SRCS
     "wifi_voice.c"
     "timer_commands.c"
     "say_server.c"
+    "meowkit_features.c"
     "nfc_commands.c"   # CONFIG_MEOWKIT_NFC（未經硬體測試，預設關）
     "st25r3916.c"
     "ble_coex.c"

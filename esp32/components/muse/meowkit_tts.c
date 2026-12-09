@@ -43,7 +43,7 @@ static atomic_bool s_done, s_failed;
 static size_t s_total;   /* task 專用：這則已收到的 MP3 位元組 */
 
 /* 上一則回覆的 MP3（重播用），PSRAM，讀端（session task）寫、重播時複製一份 */
-#define REPLAY_MAX (512 * 1024)
+#define REPLAY_MAX (256 * 1024)   /* 48 kbps 約 40 秒；PSRAM */
 static uint8_t *s_replay;
 static size_t s_replay_len;
 static uint32_t s_replay_job;

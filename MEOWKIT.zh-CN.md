@@ -122,7 +122,7 @@ EdgeTTS 用的是微软 Edge 的在线语音服务，不是官方公开 API，�
 
 例如 Claude Code 跑完任务时让 MeowKit 说一声。两种方式，共用同一个 token：
 
-1. **经 TTS 服务**（推荐，设备在 NAT 后面也能用）：设备对 TTS 服务做长轮询 `GET /say/poll`。
+1. **经 TTS 服务**（推荐，设备在 NAT 后面也能用）：设备每 5 秒向 TTS 服务问一次 `GET /say/poll`。
    ```bash
    curl -X POST -H "Authorization: Bearer $SAY_TOKEN" http://<TTS 服务>:8005/say --data-binary '任务完成'
    ```
@@ -133,6 +133,18 @@ token 设置：
 - TTS 服务端：设环境变量 `SAY_TOKEN` 或参数 `--say-token`。
 
 没设 token 就不会开启。
+
+### 功能开关（省内部 RAM）
+
+存在 microSD 的 `/muse/features.txt`。可以用语音切换（`device.features`），也可以用串口 `>features`、`>feature=名称:0|1`，改了立刻生效。
+
+| 名称 | 默认 | 内部 RAM（实测） |
+|---|---|---|
+| `say_poll` | 开 | 几乎 0（每 5 秒短轮询一次，不常驻连接） |
+| `say_direct` | 关 | 约 2.7 KB（设备上的 :8080 HTTP 服务器） |
+| `gestures` | 开 | 约 0.25 KB（翻面静音、摇一摇重播） |
+
+Muse 返回指令结果需要约 16 KB 可用于 DMA 的内部 RAM，目前开机稳定后约 20 KB。所以要开 `say_direct` 前，请先确认心跳 log 里的 `dma=` 够用。
 
 ## 操作
 
