@@ -2722,6 +2722,11 @@ static void http_tts_stream(int i, bool final)
     }
     msg_t &m = s_turn.msgs[i];
     const char *t = s_turn.texts + i * TEXT_MAX;
+    /* 走公開 HTTPS（不在家）：每次連線都要 2～3 秒 TLS 握手、內部 RAM 也會掉，
+     * 不逐句送，等整則收完由 start_tts 一次送（一次握手、句間不停頓） */
+    if (meowkit_tts_public() && m.tts == TTS_NONE) {
+        return;
+    }
     if (m.tts == TTS_NONE && s_turn.tts_msg < 0 && !final) {
         if (!sentence_end(t, 0, m.len, true) || !meowkit_tts_begin()) {
             return;
