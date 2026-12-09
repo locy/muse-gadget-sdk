@@ -134,6 +134,55 @@ Setting the token:
 
 Both stay off without a token.
 
+### Away from home (public HTTPS fallback)
+
+At home the device talks to the TTS server over LAN HTTP. If that doesn't answer within 3 s, it uses `CONFIG_MEOWKIT_TTS_URL_PUBLIC` (HTTPS, verified with the ESP-IDF certificate bundle). It remembers the LAN failure for 5 minutes, and push polling slows to every 30 s in the meantime. With `SAY_TOKEN` set, the server requires the token on `/tts`, `/say` and `/say/poll`, so only token holders can use it once it's public.
+
+Device (`devices/sdkconfig.meowkit.local`, git-ignored):
+
+```
+CONFIG_MEOWKIT_TTS_URL="http://<lan-ip>:8005/tts"
+CONFIG_MEOWKIT_TTS_URL_PUBLIC="https://tts.example.com/tts"
+CONFIG_MEOWKIT_TTS_TOKEN="<long random string>"
+```
+
+Server, pick one:
+
+**A. Cloudflare Tunnel** (no open router port, certificates handled for you)
+
+```bash
+cloudflared tunnel login                       # first time: authorise your domain in a browser
+cloudflared tunnel create meowkit-tts          # skip if you already have a tunnel; just add the ingress
+cloudflared tunnel route dns <tunnel> tts.example.com
+```
+
+Add this to the ingress in `config.yml`, before the final `http_status:404` rule, then restart cloudflared:
+
+```yaml
+- hostname: tts.example.com
+  service: http://localhost:8005
+```
+
+Trade-off: TLS ends at Cloudflare, so Cloudflare can see replies and pushed text. It also needs a domain on Cloudflare.
+
+**B. Your own reverse proxy** (no third party in the path)
+
+Forward port 443 on the router to the server and let Caddy get a Let's Encrypt certificate:
+
+```
+tts.example.com {
+    reverse_proxy localhost:8005
+}
+```
+
+Trade-off: it needs a fixed IP or DDNS and an open router port, and the host faces the internet directly, so keep its firewall tight.
+
+Either way:
+
+- Every TTS request does a TLS handshake, so speech starts 0.3–1 s later away from home (estimate).
+- The handshake also dips internal RAM. Check `dma=` in the heartbeat log and make sure it stays above 16 KB.
+- If the device is lost, change the token on both the server and the device.
+
 ### Feature switches (save internal RAM)
 
 They live in `/muse/features.txt` on the microSD. Switch them by voice (`device.features`) or over serial with `>features` and `>feature=name:0|1`; changes apply at once.

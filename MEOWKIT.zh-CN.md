@@ -134,6 +134,55 @@ token 设置：
 
 没设 token 就不会开启。
 
+### 出门使用（公开 HTTPS 备援）
+
+在家时设备走局域网 HTTP。局域网 3 秒连不上，就改连 `CONFIG_MEOWKIT_TTS_URL_PUBLIC`（HTTPS，用 ESP-IDF 证书包验证）；局域网失败会记 5 分钟，期间推送轮询放慢成 30 秒一次。TTS 服务设了 `SAY_TOKEN` 后，`/tts`、`/say`、`/say/poll` 全部都要 token，公开出去也只有持有 token 的人能用。
+
+设备端（`devices/sdkconfig.meowkit.local`，不进 git）：
+
+```
+CONFIG_MEOWKIT_TTS_URL="http://<局域网 IP>:8005/tts"
+CONFIG_MEOWKIT_TTS_URL_PUBLIC="https://tts.example.com/tts"
+CONFIG_MEOWKIT_TTS_TOKEN="<长随机字符串>"
+```
+
+服务器端二选一：
+
+**A. Cloudflare Tunnel**（不用开路由器端口，证书自动处理）
+
+```bash
+cloudflared tunnel login                       # 第一次：浏览器授权域名
+cloudflared tunnel create meowkit-tts          # 已有 tunnel 可跳过，直接加 ingress
+cloudflared tunnel route dns <tunnel> tts.example.com
+```
+
+`config.yml` 的 ingress 加一段（要放在最后的 `http_status:404` 之前），再重启 cloudflared：
+
+```yaml
+- hostname: tts.example.com
+  service: http://localhost:8005
+```
+
+代价：TLS 在 Cloudflare 端解开，回复与推送内容 Cloudflare 看得到；需要一个托管在 Cloudflare 的域名。
+
+**B. 自建反向代理**（流量不经第三方）
+
+路由器把 443 转到服务器，用 Caddy 自动申请 Let's Encrypt 证书：
+
+```
+tts.example.com {
+    reverse_proxy localhost:8005
+}
+```
+
+代价：要有固定 IP 或 DDNS、开路由器端口，主机直接面对互联网（管好防火墙）。
+
+两种都要注意：
+
+- 每次 TTS 请求都要做 TLS 握手，出门时开口会慢 0.3～1 秒（估计）。
+- 握手时内部 RAM 会往下掉，请先看心跳 log 的 `dma=`，确认不会低于 16 KB。
+- 设备丢失时，服务器和设备都要换 token。
+
 ### 功能开关（省内部 RAM）
 
 存在 microSD 的 `/muse/features.txt`。可以用语音切换（`device.features`），也可以用串口 `>features`、`>feature=名称:0|1`，改了立刻生效。
