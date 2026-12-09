@@ -684,6 +684,26 @@ i2c_master_bus_handle_t meowkit_i2c_bus(void)
     return s_i2c;
 }
 
+/* >audio 診斷：讀 PCA9557 輸出／方向、ES8311 主要暫存器（電源、DAC 靜音 0x31、音量 0x32） */
+void meowkit_audio_diag(void);
+void meowkit_audio_diag(void)
+{
+    uint8_t out = 0, dir = 0;
+    esp_err_t e1 = reg_read(s_pca, 0x01, &out), e2 = reg_read(s_pca, 0x03, &dir);
+    printf("@audio pca out=0x%02x dir=0x%02x (cache 0x%02x) pa=%d err=%d/%d\n", out, dir, s_pca_out,
+           (out >> IOEXP_PA_EN) & 1, e1, e2);
+    i2c_master_dev_handle_t es;
+    if (add_dev(ES8311_CODEC_DEFAULT_ADDR >> 1, &es) != ESP_OK) return;
+    static const uint8_t regs[] = { 0x00, 0x01, 0x02, 0x09, 0x0A, 0x0D, 0x0E, 0x12, 0x13, 0x14, 0x31, 0x32, 0x37, 0xFD };
+    printf("@audio es8311");
+    for (size_t i = 0; i < sizeof(regs); i++) {
+        uint8_t v = 0;
+        printf(" %02x=%s%02x", regs[i], reg_read(es, regs[i], &v) == ESP_OK ? "" : "!", v);
+    }
+    printf("\n");
+    i2c_master_bus_rm_device(es);
+}
+
 const muse_board_t *muse_board_get(void)
 {
     return &s_board;

@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include "muse_audio.h"
 #include "muse_bootguard.h"
 #include "muse_local_press.h"
 #include "muse_restart.h"
@@ -240,6 +241,24 @@ bool sdk_token_console_command(const char *line) {
         return true;
     }
     if (mk_features_console(line)) return true;
+    if (!strcmp(line, "audio")) {
+        extern void meowkit_audio_diag(void);
+        meowkit_audio_diag();
+        /* 直接寫 0.5 秒 1 kHz 測試音，看 I2S 寫入是否成功（DMA 不足時會被默默丟掉） */
+        static int16_t tone[MUSE_AUDIO_CHUNK];
+        esp_err_t err = ESP_OK;
+        int fails = 0;
+        for (int k = 0; k < MUSE_AUDIO_RATE / 2; k += MUSE_AUDIO_CHUNK) {
+            for (int j = 0; j < MUSE_AUDIO_CHUNK; j++) {
+                int ph = (k + j) % (MUSE_AUDIO_RATE / 1000);
+                tone[j] = ph < MUSE_AUDIO_RATE / 2000 ? 8000 : -8000;
+            }
+            esp_err_t e = muse_audio_write(tone, MUSE_AUDIO_CHUNK);
+            if (e != ESP_OK) { err = e; fails++; }
+        }
+        printf("@audio tone write: %s, %d chunk(s) failed\n", esp_err_to_name(err), fails);
+        return true;
+    }
     if (!strcmp(line, "replay")) {
         printf("@replay %s\n", meowkit_replay_last() ? "ok" : "none");
         return true;

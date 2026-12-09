@@ -351,6 +351,19 @@ void muse_audio_power(bool on)
         unlock();
         return;
     }
+#if CONFIG_MUSE_BOARD_MEOWKIT_S3
+    /* MeowKit：內部 DMA RAM 很緊（某些基地台下 Wi-Fi 多吃幾 KB），codec 關了再開常搶不到
+     * 12.5 KB 的 I2S DMA、喇叭整段啞掉。待機只關功放，codec 與 DMA 留著。
+     * ponytail: codec 待機多耗幾 mA，換來醒來必有聲音 */
+    if (s_open) {
+        s_want_open = true;
+        if (muse_board->audio_power) {
+            muse_board->audio_power(on);
+        }
+        unlock();
+        return;
+    }
+#endif
     s_want_open = on;   /* resting: no read or write opens them again */
     if (on == s_open) {
         unlock();
