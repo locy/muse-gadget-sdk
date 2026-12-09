@@ -23,6 +23,8 @@ set(GADGET_SRCS
     "ir_commands.c"
     "imu_commands.c"
     "wifi_voice.c"
+    "timer_commands.c"
+    "say_server.c"
     "nfc_commands.c"   # CONFIG_MEOWKIT_NFC（未經硬體測試，預設關）
     "st25r3916.c"
     "ble_coex.c"
@@ -79,6 +81,7 @@ set(GADGET_REQUIRES
     esp_event
     esp_netif
     esp_http_client
+    esp_http_server   # MeowKit /say（say_server.c）
     app_update
     bootloader_support   # otadata entries (commit_pending_image)
     esp_app_format

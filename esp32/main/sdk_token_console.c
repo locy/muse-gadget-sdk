@@ -25,6 +25,7 @@
 
 #include <ctype.h>
 #include "imu_commands.h"
+#include "meowkit_tts.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -230,6 +231,17 @@ bool sdk_token_console_command(const char *line) {
 #endif
 #if CONFIG_MEOWKIT_IMU
     if (imu_console_command(line)) return true;
+#endif
+#if CONFIG_MEOWKIT_TTS
+    /* >say=<文字>：本機唸出；>replay：重播上一則回覆 */
+    if (!strncmp(line, "say=", 4)) {
+        printf("@say %s\n", meowkit_say(line + 4) ? "ok" : "error");
+        return true;
+    }
+    if (!strcmp(line, "replay")) {
+        printf("@replay %s\n", meowkit_replay_last() ? "ok" : "none");
+        return true;
+    }
 #endif
     if (!strcmp(line, "version")) {
         // The web flasher reads the version back before it says Done.

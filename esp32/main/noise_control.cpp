@@ -19,6 +19,7 @@
 #include "imu_commands.h"
 #include "wifi_voice.h"
 #include "nfc_commands.h"
+#include "timer_commands.h"
 #include "noise_control.h"
 #if CONFIG_MUSE_WASM_APPS
 #include "muse_apps.h"
@@ -2393,6 +2394,9 @@ static char *build_register_json(void) {
 #endif
 #if CONFIG_MEOWKIT_NFC
     nfc_commands_register(commands);
+#endif
+#if CONFIG_MEOWKIT_TIMER
+    timer_commands_register(commands);
 #endif
 #if CONFIG_MUSE_BOOTGUARD_SAFE_LINK_QUIET
     // SAFE mode on a build without musegadgets: link.register lists

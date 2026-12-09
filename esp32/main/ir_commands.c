@@ -308,7 +308,11 @@ static void worker(void *arg) {
     for (job_t *job;;) {
         if (xQueueReceive(s_jobs, &job, portMAX_DELAY) != pdTRUE) continue;
         cJSON *result = run(job->command, job->params);
-        noise_ctrl_send_command_result(job->session_generation, job->request_id, result);
+        if (job->request_id[0]) {
+            noise_ctrl_send_command_result(job->session_generation, job->request_id, result);
+        } else {
+            cJSON_Delete(result);   /* 本機觸發（計時器）：沒有人等結果 */
+        }
         cJSON_Delete(job->params);
         free(job);
     }
@@ -360,6 +364,17 @@ void ir_commands_register(cJSON *commands) {
     req = cJSON_CreateObject();
     cJSON_AddItemToObject(req, "name", param("string", "A learned signal"));
     add(commands, "ir.delete", "Delete a learned infrared signal.", req, NULL, 0);
+}
+
+bool ir_commands_send_local(const char *name)
+{
+    cJSON *params = cJSON_CreateObject();
+    cJSON_AddStringToObject(params, "name", name);
+    cJSON *r = ir_commands_handle("ir.send", params, "", 0);
+    bool ok = r && cJSON_IsTrue(cJSON_GetObjectItem(r, "_async"));
+    cJSON_Delete(r);
+    cJSON_Delete(params);
+    return ok;
 }
 
 cJSON *ir_commands_handle(const char *command, const cJSON *params, const char *request_id,

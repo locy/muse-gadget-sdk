@@ -23,6 +23,9 @@
 | 六軸 | BMI270 | ✅ 已實機驗證 | `motion.read`：角度、擺放方向、步數 |
 | 指南針 | BMM150（BMI270 AUX） | ✅ 讀值已驗證 | `compass.read` / `compass.calibrate`；方位準確度未對照 |
 | Wi-Fi 語音切換 | — | ⚠️ 已燒錄、未實測 | 只限已儲存的網路 |
+| 計時器／鬧鐘 | — | ✅ 已實機驗證 | `timer.set`：時間到唸出提醒，可順便發紅外線；存 microSD |
+| 翻面靜音／搖一搖重播 | BMI270 | ⚠️ 已燒錄、未實測 | 螢幕朝下 1.5 秒靜音；搖一搖重播上一則回覆（重播本身已驗證） |
+| 推播唸出 | — | ✅ 已實機驗證 | 其他程式 `POST /say` 讓掌機開口，見〈推播〉 |
 | **NFC** | ST25R3916（**選配模組**） | ❌ **未經實體硬體測試，預設關閉** | 見〈NFC〉 |
 | 外接 Flash | W25Q64 | — 未使用 | |
 
@@ -115,6 +118,22 @@ python -m venv .venv && .venv/bin/pip install edge-tts
 
 EdgeTTS 用的是微軟 Edge 的線上語音服務，不是官方公開 API，請自行評估使用條款。
 
+## 推播（讓其他程式叫掌機開口）
+
+例如 Claude Code 跑完任務時讓 MeowKit 講一聲。兩種方式，共用同一個 token：
+
+1. **經 TTS 服務**（推薦，裝置在 NAT 後面也能用）：裝置對 TTS 服務做長輪詢 `GET /say/poll`。
+   ```bash
+   curl -X POST -H "Authorization: Bearer $SAY_TOKEN" http://<TTS 服務>:8005/say --data-binary '任務完成'
+   ```
+2. **直接打裝置**（同一個區網）：`POST http://<裝置 IP>:8080/say`，標頭和本文都一樣。
+
+token 設定：
+- 裝置端：在 `devices/sdkconfig.meowkit.local` 加 `CONFIG_MEOWKIT_SAY_TOKEN="…"`。
+- TTS 服務端：設環境變數 `SAY_TOKEN` 或參數 `--say-token`。
+
+沒設 token 就不會開啟。
+
 ## 操作
 
 | 按鍵 | 功能 |
@@ -135,11 +154,12 @@ EdgeTTS 用的是微軟 Edge 的線上語音服務，不是官方公開 API，�
 | `motion.read` | 加速度、俯仰／翻滾、擺放方向、步數 |
 | `compass.read` / `compass.calibrate` | 方位（含傾斜補償）／15 秒校正 |
 | `wifi.list` / `wifi.scan` / `wifi.switch` / `wifi.forget` | 只限**已儲存**的網路；密碼留在裝置上，不經雲端 |
+| `timer.set` / `timer.list` / `timer.cancel` | 計時器／鬧鐘（幾分鐘後或指定時刻 `HH:MM`），時間到唸出，可附紅外線 |
 | `nfc.scan` | 只有開啟 `CONFIG_MEOWKIT_NFC` 時才有，未經測試 |
 
 ## 序列埠指令（115200，指令以 `>` 開頭）
 
-`>sdk_token=…`、`>sdopen=` / `>sdput=` / `>sdclose=`（sdput.py 使用）、`>imu`、`>compass`、`>compass.cal`、`>rtc.save`、`>clock=<unix 秒>,<UTC 偏移分鐘>`（SDK 內建）、`>ptt=1` / `>ptt=0`（模擬按 A）、`>chat=<文字>`、`>power`。
+`>sdk_token=…`、`>sdopen=` / `>sdput=` / `>sdclose=`（sdput.py 使用）、`>imu`、`>compass`、`>compass.cal`、`>rtc.save`、`>say=<文字>`、`>replay`、`>clock=<unix 秒>,<UTC 偏移分鐘>`（SDK 內建）、`>ptt=1` / `>ptt=0`（模擬按 A）、`>chat=<文字>`、`>power`。
 
 ## NFC
 

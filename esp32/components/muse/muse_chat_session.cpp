@@ -3899,14 +3899,45 @@ extern "C" size_t muse_hatch_turn_read(int16_t *pcm, size_t frames, int wait_ms)
 }
 
 /* Bench test: decodes the embedded test_reply.mp3 exactly as a reply is decoded. */
+#if CONFIG_MEOWKIT_TTS
+/* MeowKit：本機唸出／重播的 MP3（meowkit_tts.c 交來，這裡接手並在用完後 free） */
+static portMUX_TYPE s_mk_mux = portMUX_INITIALIZER_UNLOCKED;
+static uint8_t *s_mk_mp3;
+static size_t s_mk_len;
+
+extern "C" void muse_hatch_mp3_source(uint8_t *mp3, size_t len)
+{
+    portENTER_CRITICAL(&s_mk_mux);
+    uint8_t *old = s_mk_mp3;
+    s_mk_mp3 = mp3;
+    s_mk_len = len;
+    portEXIT_CRITICAL(&s_mk_mux);
+    free(old);   /* 還沒播的舊的作廢 */
+}
+#endif
+
 static size_t mp3_selftest(int16_t **pcm_out)
 {
-    extern const uint8_t mp3_start[] asm("_binary_test_reply_mp3_start");
+    extern const uint8_t mp3_embedded[] asm("_binary_test_reply_mp3_start");
     extern const uint8_t mp3_end[] asm("_binary_test_reply_mp3_end");
-    size_t len = mp3_end - mp3_start;
+    const uint8_t *mp3_start = mp3_embedded;
+    size_t len = mp3_end - mp3_embedded;
+    size_t cap = MIC_RATE * 10;
+#if CONFIG_MEOWKIT_TTS
+    portENTER_CRITICAL(&s_mk_mux);
+    uint8_t *own = s_mk_mp3;
+    size_t own_len = s_mk_len;
+    s_mk_mp3 = nullptr;
+    portEXIT_CRITICAL(&s_mk_mux);
+    if (own) {
+        mp3_start = own;
+        len = own_len;
+        cap = len * 8 / 32 * MIC_RATE / 1000 + MIC_RATE;   /* 以 32 kbps 估最長時間，多留 1 秒 */
+    }
+    struct OwnFree { uint8_t *p; ~OwnFree() { free(p); } } own_free{own};
+#endif
     mp3dec_t *dec = (mp3dec_t *)psram_alloc(sizeof(mp3dec_t));
     int16_t *pcm = (int16_t *)psram_alloc(MINIMP3_MAX_SAMPLES_PER_FRAME * sizeof(int16_t));
-    size_t cap = MIC_RATE * 10;
     int16_t *out = (int16_t *)psram_alloc(cap * sizeof(int16_t));
     if (!dec || !pcm || !out) {
         free(dec);

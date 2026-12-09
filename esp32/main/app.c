@@ -73,6 +73,7 @@
 #include "imu_commands.h"
 #include "wifi_voice.h"
 #include "nfc_commands.h"
+#include "timer_commands.h"
 #include "ble_server.h"
 #include "resetup_gap.h"
 #include "helper_task.h"
@@ -3745,6 +3746,11 @@ static cJSON *on_ws_command(
 #if CONFIG_MEOWKIT_WIFI_VOICE
     if (wifi_voice_handles(command)) {
         return wifi_voice_handle(command, params, request_id, session_generation);
+    }
+#endif
+#if CONFIG_MEOWKIT_TIMER
+    if (timer_commands_handles(command)) {
+        return timer_commands_handle(command, params);
     }
 #endif
 #if CONFIG_MEOWKIT_NFC

@@ -62,3 +62,6 @@ CONFIG_MEOWKIT_TTS=y
 CONFIG_MEOWKIT_IMU=y
 # 語音切換已儲存的 Wi-Fi（wifi.list/scan/switch/forget）
 CONFIG_MEOWKIT_WIFI_VOICE=y
+# 計時器／鬧鐘；區網推播 POST /say（token 放 sdkconfig.meowkit.local）
+CONFIG_MEOWKIT_TIMER=y
+CONFIG_MEOWKIT_SAY_SERVER=y

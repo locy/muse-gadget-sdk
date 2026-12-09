@@ -22,6 +22,10 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "esp_timer.h"
+#include "meowkit_tts.h"
+#include "muse_audio.h"
+#include "muse_settings.h"
 #include "muse_state.h"
 #include "noise_control.h"
 
@@ -320,7 +324,7 @@ static cJSON *read_compass(void)
 
 // ---- 工作 task（第一次要上傳初始化韌體，不在呼叫端做） ----
 
-typedef enum { JOB_MOTION, JOB_COMPASS, JOB_CALIBRATE, JOB_SHOW_MOTION, JOB_SHOW_COMPASS } job_kind_t;
+typedef enum { JOB_MOTION, JOB_COMPASS, JOB_CALIBRATE, JOB_SHOW_MOTION, JOB_SHOW_COMPASS, JOB_START } job_kind_t;
 
 typedef struct {
     job_kind_t kind;
@@ -372,11 +376,71 @@ static void show(job_kind_t kind)
     cJSON_Delete(p);
 }
 
+/* ---- 常駐手勢（10 Hz）：翻面靜音、搖一搖重播上一則回覆 ---- */
+static bool s_monitor;
+
+static void monitor_tick(void)
+{
+    static int64_t s_down_since, s_up_since, s_win, s_last_shake;
+    static bool s_muted;
+    static int s_hits;
+    float a[3];
+    if (!s_imu || !read_acc(a)) return;
+    int64_t now = esp_timer_get_time();
+    if (a[2] < -0.8f) {   /* 螢幕朝下 */
+        s_up_since = 0;
+        if (!s_down_since) s_down_since = now;
+        if (!s_muted && now - s_down_since > 1500000) {
+            s_muted = true;
+            muse_audio_set_volume(0);   /* 只改當下音量，不存設定 */
+            ESP_LOGI(TAG, "face down: muted");
+        }
+    } else {
+        s_down_since = 0;
+        if (s_muted) {
+            if (!s_up_since) s_up_since = now;
+            if (now - s_up_since > 500000) {
+                s_muted = false;
+                muse_audio_set_volume(muse_settings_volume());
+                muse_state_set_caption("取消靜音");
+                ESP_LOGI(TAG, "face up: volume back");
+            }
+        }
+    }
+    /* 搖一搖：1 秒內 3 次超過 1.7 g（量程 ±2 g，走路約 1.2 g） */
+    float g = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+    if (g > 1.7f && !s_muted) {
+        if (now - s_win > 1000000) {
+            s_win = now;
+            s_hits = 0;
+        }
+        if (++s_hits >= 3 && now - s_last_shake > 3000000) {
+            s_last_shake = now;
+            s_hits = 0;
+            ESP_LOGI(TAG, "shake: replay");
+            muse_state_set_caption(meowkit_replay_last() ? "重播上一則回覆" : "還沒有可以重播的回覆");
+            muse_state_poke();
+        }
+    }
+}
+
 static void worker(void *arg)
 {
     (void)arg;
     for (job_t job;;) {
-        if (xQueueReceive(s_jobs, &job, portMAX_DELAY) != pdTRUE) continue;
+        if (xQueueReceive(s_jobs, &job, s_monitor ? pdMS_TO_TICKS(100) : portMAX_DELAY) != pdTRUE) {
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            monitor_tick();
+            xSemaphoreGive(s_lock);
+            continue;
+        }
+        if (job.kind == JOB_START) {
+            vTaskDelay(pdMS_TO_TICKS(8000));   /* 等開機的 I2C、畫面、Wi-Fi 先就緒 */
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            s_monitor = imu_up();
+            xSemaphoreGive(s_lock);
+            continue;
+        }
         xSemaphoreTake(s_lock, portMAX_DELAY);
         if (job.kind == JOB_SHOW_MOTION || job.kind == JOB_SHOW_COMPASS) {
             show(job.kind);
@@ -481,6 +545,12 @@ bool imu_console_command(const char *line)
     if (!strcmp(line, "compass")) return post(JOB_COMPASS, NULL, 0) || printf("@compass {\"ok\":false}\n");
     if (!strcmp(line, "compass.cal")) return post(JOB_CALIBRATE, NULL, 0) || printf("@compass {\"ok\":false}\n");
     return false;
+}
+
+/* 開機呼叫：BMI270 常駐，開翻面靜音與搖一搖重播 */
+void imu_commands_start(void)
+{
+    post(JOB_START, NULL, 0);
 }
 
 /* 板子的搖桿左右（board_meowkit_s3.c 以 weak 符號呼叫）：-1 左＝角度、1 右＝方位 */

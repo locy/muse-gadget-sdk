@@ -23,6 +23,9 @@ A port of Meta's [Muse Gadget SDK](https://github.com/facebookincubator/muse-gad
 | IMU | BMI270 | ✅ verified | `motion.read`: angles, how it lies, steps |
 | Compass | BMM150 (BMI270 AUX) | ✅ readings verified | `compass.read` / `compass.calibrate`; heading accuracy not checked |
 | Wi-Fi by voice | — | ⚠️ flashed, untested | Saved networks only |
+| Timers / alarms | — | ✅ verified | `timer.set`: spoken reminder, optional IR; kept on microSD |
+| Face-down mute / shake to replay | BMI270 | ⚠️ flashed, untested | Screen down 1.5 s mutes; shake replays the last reply (replay itself verified) |
+| Push to speak | — | ✅ verified | Other programs `POST /say` to make it talk — see "Push" |
 | **NFC** | ST25R3916 (**optional add-on**) | ❌ **never tested on hardware, off by default** | See "NFC" |
 | External flash | W25Q64 | — unused | |
 
@@ -115,6 +118,22 @@ python -m venv .venv && .venv/bin/pip install edge-tts
 
 EdgeTTS uses Microsoft Edge's online voice service, not a public API — check its terms yourself.
 
+## Push (let other programs make it talk)
+
+For example, have the MeowKit say something when a Claude Code task finishes. There are two ways, both using the same token:
+
+1. **Through the TTS server** (recommended; works with the device behind NAT): the device long-polls `GET /say/poll` on the TTS server.
+   ```bash
+   curl -X POST -H "Authorization: Bearer $SAY_TOKEN" http://<tts-server>:8005/say --data-binary 'Task done'
+   ```
+2. **Straight to the device** (same LAN): `POST http://<device-ip>:8080/say` with the same header and body.
+
+Setting the token:
+- Device: add `CONFIG_MEOWKIT_SAY_TOKEN="…"` to `devices/sdkconfig.meowkit.local`.
+- TTS server: set the `SAY_TOKEN` environment variable or pass `--say-token`.
+
+Both stay off without a token.
+
 ## Controls
 
 | Input | Action |
@@ -135,11 +154,12 @@ EdgeTTS uses Microsoft Edge's online voice service, not a public API — check i
 | `motion.read` | Acceleration, pitch/roll, orientation, steps |
 | `compass.read` / `compass.calibrate` | Tilt-compensated heading / 15 s calibration |
 | `wifi.list` / `wifi.scan` / `wifi.switch` / `wifi.forget` | **Saved** networks only; passwords stay on the device, never through the cloud |
+| `timer.set` / `timer.list` / `timer.cancel` | Timers / alarms (in N minutes or at `HH:MM`), spoken when due, optional IR |
 | `nfc.scan` | Only with `CONFIG_MEOWKIT_NFC`, untested |
 
 ## Serial commands (115200, lines start with `>`)
 
-`>sdk_token=…`, `>sdopen=` / `>sdput=` / `>sdclose=` (used by sdput.py), `>imu`, `>compass`, `>compass.cal`, `>rtc.save`, `>clock=<unix s>,<UTC offset min>` (SDK built-in), `>ptt=1` / `>ptt=0` (press A), `>chat=<text>`, `>power`.
+`>sdk_token=…`, `>sdopen=` / `>sdput=` / `>sdclose=` (used by sdput.py), `>imu`, `>compass`, `>compass.cal`, `>rtc.save`, `>say=<text>`, `>replay`, `>clock=<unix s>,<UTC offset min>` (SDK built-in), `>ptt=1` / `>ptt=0` (press A), `>chat=<text>`, `>power`.
 
 ## NFC
 

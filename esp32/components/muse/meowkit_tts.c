@@ -19,6 +19,8 @@
 #include "freertos/queue.h"
 #include "freertos/stream_buffer.h"
 #include "freertos/task.h"
+#include "muse_chat.h"
+#include "muse_voice.h"
 
 static const char *TAG = "meowkit_tts";
 
@@ -39,6 +41,29 @@ static atomic_uint s_job;      /* 最新的工作；換號＝前一個作廢 */
 static atomic_uint s_active;   /* task 已清空 buffer、正在寫的工作 */
 static atomic_bool s_done, s_failed;
 static size_t s_total;   /* task 專用：這則已收到的 MP3 位元組 */
+
+/* 上一則回覆的 MP3（重播用），PSRAM，讀端（session task）寫、重播時複製一份 */
+#define REPLAY_MAX (512 * 1024)
+static uint8_t *s_replay;
+static size_t s_replay_len;
+static uint32_t s_replay_job;
+static portMUX_TYPE s_replay_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static void replay_keep(uint32_t job, const uint8_t *data, size_t n)
+{
+    if (!s_replay) s_replay = heap_caps_malloc(REPLAY_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_replay) return;
+    portENTER_CRITICAL(&s_replay_mux);
+    if (job != s_replay_job) {   /* 新的一則：重來 */
+        s_replay_job = job;
+        s_replay_len = 0;
+    }
+    if (s_replay_len + n <= REPLAY_MAX) {
+        memcpy(s_replay + s_replay_len, data, n);
+        s_replay_len += n;
+    }
+    portEXIT_CRITICAL(&s_replay_mux);
+}
 
 static bool fetch(const req_t *r, uint8_t *buf)
 {
@@ -179,10 +204,95 @@ size_t meowkit_tts_read(uint8_t *buf, size_t max, meowkit_tts_state_t *state)
     }
     bool done = atomic_load(&s_done);   /* 先讀 done 再收：done 之前的資料一定都已進 buffer */
     size_t n = xStreamBufferReceive(s_sb, buf, max, 0);
+    if (n) replay_keep(atomic_load(&s_job), buf, n);
     if (!n && done) {
         *state = atomic_load(&s_failed) ? MEOWKIT_TTS_FAILED : MEOWKIT_TTS_ENDED;
     }
     return n;
+}
+
+/* ---- 本機唸出：對話以外的時間（計時器、/say、重播）讓裝置開口 ---- */
+
+/* 把整段 MP3（PSRAM，接手所有權）交給 voice task 的 MP3 播放路徑 */
+static void play_mp3(uint8_t *mp3, size_t len)
+{
+    muse_hatch_mp3_source(mp3, len);
+    muse_voice_request_mp3test();
+}
+
+bool meowkit_replay_last(void)
+{
+    uint8_t *copy = NULL;
+    size_t len = 0;
+    portENTER_CRITICAL(&s_replay_mux);
+    len = s_replay_len;
+    portEXIT_CRITICAL(&s_replay_mux);
+    if (!len || !(copy = heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT))) return false;
+    portENTER_CRITICAL(&s_replay_mux);
+    len = len < s_replay_len ? len : s_replay_len;
+    memcpy(copy, s_replay, len);
+    portEXIT_CRITICAL(&s_replay_mux);
+    ESP_LOGI(TAG, "replaying the last reply (%u bytes MP3)", (unsigned)len);
+    play_mp3(copy, len);
+    return true;
+}
+
+#define SAY_MAX (256 * 1024)
+static QueueHandle_t s_say_q;
+
+/* 整段下載（PSRAM），完成才播；ponytail: 不串流，唸長文會等比較久 */
+static void say_task(void *arg)
+{
+    (void)arg;
+    for (char *text;;) {
+        if (xQueueReceive(s_say_q, &text, portMAX_DELAY) != pdTRUE) continue;
+        uint8_t *buf = heap_caps_malloc(SAY_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        size_t len = 0;
+        esp_http_client_config_t cfg = {
+            .url = CONFIG_MEOWKIT_TTS_URL, .method = HTTP_METHOD_POST, .timeout_ms = 15000, .buffer_size = CHUNK,
+        };
+        esp_http_client_handle_t c = buf ? esp_http_client_init(&cfg) : NULL;
+        size_t tl = strlen(text);
+        if (c) {
+            esp_http_client_set_header(c, "Content-Type", "text/plain; charset=utf-8");
+            if (esp_http_client_open(c, tl) == ESP_OK && esp_http_client_write(c, text, tl) == (int)tl) {
+                esp_http_client_fetch_headers(c);
+                if (esp_http_client_get_status_code(c) == 200) {
+                    for (int n; len < SAY_MAX && (n = esp_http_client_read(c, (char *)buf + len, SAY_MAX - len)) > 0;) {
+                        len += n;
+                    }
+                }
+            }
+            esp_http_client_cleanup(c);
+        }
+        if (len) {
+            ESP_LOGI(TAG, "say: %u bytes of text -> %u bytes MP3", (unsigned)tl, (unsigned)len);
+            play_mp3(buf, len);   /* 交出所有權 */
+        } else {
+            ESP_LOGW(TAG, "say failed");
+            free(buf);
+        }
+        free(text);
+    }
+}
+
+bool meowkit_say(const char *text)
+{
+    if (!CONFIG_MEOWKIT_TTS_URL[0] || !text || !text[0]) return false;
+    if (!s_say_q) {
+        s_say_q = xQueueCreate(4, sizeof(char *));
+        if (!s_say_q || xTaskCreatePinnedToCoreWithCaps(say_task, "meowkit_say", 6144, NULL, 4, NULL, tskNO_AFFINITY,
+                                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+            ESP_LOGE(TAG, "say init failed");
+            return false;
+        }
+    }
+    char *copy = strdup(text);
+    if (!copy || xQueueSend(s_say_q, &copy, 0) != pdTRUE) {
+        free(copy);
+        return false;
+    }
+    return true;
 }
 
 #endif  // CONFIG_MEOWKIT_TTS

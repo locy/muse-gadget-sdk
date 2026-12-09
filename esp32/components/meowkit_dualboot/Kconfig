@@ -30,4 +30,23 @@ menu "MeowKit dual-boot"
         bool "Muse commands to list/scan/switch/forget SAVED Wi-Fi networks by voice"
         depends on MUSE_BOARD_MEOWKIT_S3
         default n
+    config MEOWKIT_TIMER
+        bool "Muse timers/alarms (timer.set/list/cancel): spoken reminder, optional IR"
+        depends on MUSE_BOARD_MEOWKIT_S3 && MEOWKIT_TTS
+        default n
+
+    config MEOWKIT_SAY_SERVER
+        bool "LAN endpoint POST /say: speak text sent by other programs (bearer token)"
+        depends on MEOWKIT_TIMER
+        default n
+
+    config MEOWKIT_SAY_PORT
+        int "Port for /say"
+        depends on MEOWKIT_SAY_SERVER
+        default 8080
+
+    config MEOWKIT_SAY_TOKEN
+        string "Bearer token for /say (empty: server off). Put it in a local, untracked sdkconfig file"
+        depends on MEOWKIT_SAY_SERVER
+        default ""
 endmenu

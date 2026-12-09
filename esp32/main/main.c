@@ -22,6 +22,12 @@
 #if CONFIG_MEOWKIT_NFC
 #include "nfc_commands.h"
 #endif
+#if CONFIG_MEOWKIT_IMU
+#include "imu_commands.h"
+#endif
+#if CONFIG_MEOWKIT_TIMER
+#include "timer_commands.h"
+#endif
 #if CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP
 #include "esp_psram.h"
 #endif
@@ -169,6 +175,12 @@ void app_main(void) {
     muse_glue_start();   /* the board's SAFE key watch first (muse_bootguard_entry_watch) */
 #else
     button_safe_entry_watch();   /* the Link button: the way into SAFE from the boot's start */
+#endif
+#if CONFIG_MEOWKIT_TIMER
+    timer_commands_start();   /* 計時器；也負責開 /say server */
+#endif
+#if CONFIG_MEOWKIT_IMU
+    imu_commands_start();   /* 翻面靜音、搖一搖重播 */
 #endif
 #if CONFIG_MEOWKIT_NFC
     nfc_commands_start();   /* NFC worker：等板子 I2C 就緒後印 IC id */

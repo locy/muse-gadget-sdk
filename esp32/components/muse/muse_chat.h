@@ -174,6 +174,8 @@ size_t muse_hatch_turn_read(int16_t *pcm, size_t frames, int wait_ms);
 
 /* Bench test: decodes a built-in MP3 to 16 kHz; caller frees *pcm. Returns frames. */
 size_t muse_hatch_mp3_selftest(int16_t **pcm);
+/* MeowKit：下一次 mp3 selftest 改播這段 MP3（接手所有權，播完 free） */
+void muse_hatch_mp3_source(uint8_t *mp3, size_t len);
 
 /*
  * As muse_hatch_turn_audio, for a note recorded before the turn began: takes
