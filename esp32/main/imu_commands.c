@@ -1,7 +1,8 @@
-// MeowKit 六軸（CONFIG_MEOWKIT_IMU）：Muse 指令 motion.read，序列埠 >imu。
-// BMI270 在 I2C 0x68，共用板子的 bus（meowkit_i2c_bus）；Espressif bmi270_sensor 負責載入 Bosch 初始化韌體。
-// 第一次讀才建立 sensor 並開加速度＋計步，之後一直開著（耗電約 0.2 mA）。
-// ponytail: 軸向先照晶片座標；裝上殼的實際方向對好後再改 to_screen()。磁力計 BMM150（BMI270 aux）尚未接。
+// MeowKit 六軸＋指南針（CONFIG_MEOWKIT_IMU）：Muse 指令 motion.read / compass.read，
+// 序列埠 >imu / >compass，搖桿左＝畫面顯示角度、右＝顯示方位。
+// BMI270 在 I2C 0x68（共用板子的 bus，meowkit_i2c_bus）；BMM150 掛在 BMI270 的 AUX（0x10）。
+// 第一次用才建立 sensor（上傳約 8 KB Bosch 初始化韌體），之後加速度＋計步＋磁力計一直開著。
+// 座標一律轉成「螢幕座標」：x 往右、y 往上、z 朝向看螢幕的人。
 #include "sdkconfig.h"
 #if CONFIG_MEOWKIT_IMU
 
@@ -21,23 +22,126 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "muse_state.h"
 #include "noise_control.h"
 
 static const char *TAG = "imu";
 
 #define BMI270_ADDR 0x68
+#define BMM150_AUX_ADDR 0x10
 #define G_PER_LSB (2.0f / 32768.0f)   /* ±2 g */
+#define DEG (180.0f / (float)M_PI)
+
+/* 晶片座標 → 螢幕座標。ponytail: 依實測（螢幕朝上平放讀到 z≈-1g）先設為繞 x 轉 180°；
+ * 用搖桿左確認：平放應顯示「面朝上、俯仰 0 翻滾 0」，不對就改這兩組號誌 */
+static const int8_t kAccSign[3] = { 1, -1, -1 };
+static const int8_t kMagSign[3] = { 1, -1, -1 };   /* BMM150 假設與 BMI270 同向 */
 
 i2c_master_bus_handle_t meowkit_i2c_bus(void);
 
 static bmi270_handle_t s_imu;
+static bool s_mag_ok;
 static SemaphoreHandle_t s_lock;
+
+/* ---- BMM150 出廠校正參數（Bosch bmm150.c 的 trim 與補償公式） ---- */
+static struct {
+    int8_t x1, y1, x2, y2, xy2;
+    uint8_t xy1;
+    int16_t z2, z3, z4;
+    uint16_t z1, xyz1;
+} s_trim;
+/* 硬鐵校正：轉一圈記下各軸極值，中心即偏移。ponytail: 只放 RAM，重開要再轉一圈 */
+static float s_mag_min[3] = { 1e9f, 1e9f, 1e9f }, s_mag_max[3] = { -1e9f, -1e9f, -1e9f };
+
+static int8_t aux_rd(uint8_t reg, uint8_t *d, uint16_t n) { return bmi270_aux_read(s_imu, reg, d, n); }
+static int8_t aux_wr(uint8_t reg, uint8_t v) { return bmi270_aux_write(s_imu, reg, &v, 1); }
+
+static bool bmm150_up(void)
+{
+    bmi270_aux_config_t cfg = {
+        .aux_en = BMI2_ENABLE, .manual_en = BMI2_ENABLE, .man_rd_burst = BMI2_AUX_READ_LEN_3,
+        .aux_rd_burst = BMI2_AUX_READ_LEN_3, .odr = BMI2_AUX_ODR_25HZ, .i2c_device_addr = BMM150_AUX_ADDR,
+        .read_addr = 0x42,
+    };
+    uint8_t id = 0, t1[4], t2[10];
+    if (bmi270_aux_set_config(s_imu, &cfg) != BMI2_OK || aux_wr(0x4B, 0x01) != BMI2_OK) {   /* power on */
+        return false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(5));
+    if (aux_rd(0x40, &id, 1) != BMI2_OK || id != 0x32) {
+        ESP_LOGW(TAG, "BMM150 not found on BMI270 AUX (id 0x%02x)", id);
+        return false;
+    }
+    if (aux_rd(0x5D, t1, 2) != BMI2_OK || aux_rd(0x62, t2, 10) != BMI2_OK) return false;
+    uint8_t t3[2];
+    if (aux_rd(0x70, t3, 2) != BMI2_OK) return false;
+    s_trim.x1 = (int8_t)t1[0];
+    s_trim.y1 = (int8_t)t1[1];
+    s_trim.z4 = (int16_t)(t2[1] << 8 | t2[0]);   /* 0x62 */
+    s_trim.x2 = (int8_t)t2[2];                   /* 0x64 */
+    s_trim.y2 = (int8_t)t2[3];                   /* 0x65 */
+    s_trim.z2 = (int16_t)(t2[7] << 8 | t2[6]);   /* 0x68 */
+    s_trim.z1 = (uint16_t)(t2[9] << 8 | t2[8]);  /* 0x6A */
+    uint8_t t4[4];
+    if (aux_rd(0x6C, t4, 4) != BMI2_OK) return false;
+    s_trim.xyz1 = (uint16_t)((t4[1] & 0x7F) << 8 | t4[0]);
+    s_trim.z3 = (int16_t)(t4[3] << 8 | t4[2]);
+    s_trim.xy2 = (int8_t)t3[0];
+    s_trim.xy1 = t3[1];
+    /* 一般精度（XY 9 次、Z 15 次平均），normal mode 10 Hz */
+    aux_wr(0x51, 0x04);
+    aux_wr(0x52, 0x0E);
+    aux_wr(0x4C, 0x00);
+    ESP_LOGI(TAG, "BMM150 ready");
+    return true;
+}
+
+static float comp_xy(int16_t raw, uint16_t rhall, int8_t d1, int8_t d2)
+{
+    if (raw == -4096 || !s_trim.xyz1) return NAN;
+    float r = rhall ? (float)rhall : (float)s_trim.xyz1;
+    float v = (float)s_trim.xyz1 * 16384.0f / r - 16384.0f;
+    float a = (float)s_trim.xy2 * (v * v / 268435456.0f) + v * (float)s_trim.xy1 / 16384.0f;
+    float b = ((float)d2 + 160.0f) * (a + 256.0f) * raw;
+    return (b / 8192.0f + (float)d1 * 8.0f) / 16.0f;
+}
+
+static float comp_z(int16_t raw, uint16_t rhall)
+{
+    if (raw == -16384 || !s_trim.z2 || !s_trim.z1 || !s_trim.xyz1 || !rhall) return NAN;
+    float z0 = (float)raw - (float)s_trim.z4;
+    float z1 = (float)rhall - (float)s_trim.xyz1;
+    float z4 = (float)s_trim.z2 + (float)s_trim.z1 * (float)rhall / 32768.0f;
+    return ((z0 * 131072.0f - (float)s_trim.z3 * z1) / (z4 * 4.0f)) / 16.0f;
+}
+
+/* µT，螢幕座標，已扣硬鐵偏移 */
+static bool read_mag(float m[3], bool *calibrated)
+{
+    uint8_t d[8];
+    if (!s_mag_ok || aux_rd(0x42, d, 8) != BMI2_OK) return false;
+    int16_t x = (int16_t)(d[1] << 8 | d[0]) >> 3, y = (int16_t)(d[3] << 8 | d[2]) >> 3;
+    int16_t z = (int16_t)(d[5] << 8 | d[4]) >> 1;
+    uint16_t rhall = (uint16_t)(d[7] << 8 | d[6]) >> 2;
+    float raw[3] = { comp_xy(x, rhall, s_trim.x1, s_trim.x2), comp_xy(y, rhall, s_trim.y1, s_trim.y2),
+                     comp_z(z, rhall) };
+    bool cal = true;
+    for (int i = 0; i < 3; i++) {
+        if (isnan(raw[i])) return false;
+        raw[i] *= kMagSign[i];
+        if (raw[i] < s_mag_min[i]) s_mag_min[i] = raw[i];
+        if (raw[i] > s_mag_max[i]) s_mag_max[i] = raw[i];
+        bool spread = s_mag_max[i] - s_mag_min[i] > 30.0f;   /* 地磁約 25-65 µT，轉過一圈才夠寬 */
+        cal = cal && spread;
+        m[i] = spread ? raw[i] - (s_mag_max[i] + s_mag_min[i]) / 2 : raw[i];
+    }
+    *calibrated = cal;
+    return true;
+}
 
 static bool imu_up(void)
 {
-    if (s_imu) {
-        return true;
-    }
+    if (s_imu) return true;
     i2c_master_bus_handle_t bus = meowkit_i2c_bus();
     if (!bus || bmi270_sensor_create_from_master_bus_with_address(bus, BMI270_ADDR, &s_imu, NULL,
                                                                   BMI2_GYRO_CROSS_SENS_ENABLE) != ESP_OK) {
@@ -54,61 +158,119 @@ static bool imu_up(void)
         cfg.cfg.acc.filter_perf = BMI2_POWER_OPT_MODE;
         r = bmi270_set_sensor_config(&cfg, 1, s_imu);
     }
-    const uint8_t on[] = { BMI2_ACCEL, BMI2_STEP_COUNTER };
+    const uint8_t on[] = { BMI2_ACCEL, BMI2_STEP_COUNTER, BMI2_AUX };
     if (r == BMI2_OK) r = bmi270_sensor_enable(on, sizeof(on), s_imu);
-    if (r != BMI2_OK) {
-        ESP_LOGW(TAG, "BMI270 config failed (%d)", r);
-    }
+    if (r != BMI2_OK) ESP_LOGW(TAG, "BMI270 config failed (%d)", r);
+    s_mag_ok = bmm150_up();
     vTaskDelay(pdMS_TO_TICKS(60));   /* 第一筆資料 */
     ESP_LOGI(TAG, "BMI270 ready");
     return true;
 }
 
-static const char *orientation(float x, float y, float z)
+static bool read_acc(float a[3])
 {
-    float ax = fabsf(x), ay = fabsf(y), az = fabsf(z);
-    if (az >= ax && az >= ay) return z > 0 ? "face_up" : "face_down";
-    if (ay >= ax) return y > 0 ? "upright" : "upside_down";
-    return x > 0 ? "on_right_side" : "on_left_side";
+    struct bmi2_sens_data d = { 0 };
+    if (bmi2_get_sensor_data(&d, s_imu) != BMI2_OK) return false;
+    a[0] = kAccSign[0] * d.acc.x * G_PER_LSB;
+    a[1] = kAccSign[1] * d.acc.y * G_PER_LSB;
+    a[2] = kAccSign[2] * d.acc.z * G_PER_LSB;
+    return true;
 }
 
-/* 讀一次；失敗回 NULL */
+static const char *orientation(const float a[3])
+{
+    float ax = fabsf(a[0]), ay = fabsf(a[1]), az = fabsf(a[2]);
+    if (az >= ax && az >= ay) return a[2] > 0 ? "face_up" : "face_down";
+    if (ay >= ax) return a[1] > 0 ? "upright" : "upside_down";
+    return a[0] > 0 ? "on_left_side" : "on_right_side";   /* 重力反作用朝 +x＝左側著地 */
+}
+
+static const char *orientation_zh(const char *o)
+{
+    static const char *const map[][2] = {
+        { "face_up", "面朝上" }, { "face_down", "面朝下" }, { "upright", "直立" },
+        { "upside_down", "倒立" }, { "on_left_side", "左側躺" }, { "on_right_side", "右側躺" },
+    };
+    for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
+        if (!strcmp(o, map[i][0])) return map[i][1];
+    }
+    return o;
+}
+
+/* 螢幕「上方」所指的方位，0＝北、順時針。用重力把磁場投影到水平面：E = M×U、N = U×E */
+static float heading_deg(const float a[3], const float m[3])
+{
+    float e[3] = { m[1] * a[2] - m[2] * a[1], m[2] * a[0] - m[0] * a[2], m[0] * a[1] - m[1] * a[0] };
+    float n[3] = { a[1] * e[2] - a[2] * e[1], a[2] * e[0] - a[0] * e[2], a[0] * e[1] - a[1] * e[0] };
+    /* 平放時用螢幕上方 (0,1,0)；直立時（螢幕面向人）改用螢幕背後 (0,0,-1)＝人面對的方向 */
+    bool flat = fabsf(a[2]) > fabsf(a[1]);
+    float fe = flat ? e[1] : -e[2], fn = flat ? n[1] : -n[2];
+    float h = atan2f(fe, fn) * DEG;
+    return h < 0 ? h + 360.0f : h;
+}
+
+static const char *compass_point(float h)
+{
+    static const char *const pts[] = { "北", "東北", "東", "東南", "南", "西南", "西", "西北" };
+    return pts[(int)((h + 22.5f) / 45.0f) % 8];
+}
+
+static void add_num(cJSON *o, const char *k, float v, int scale)
+{
+    cJSON_AddNumberToObject(o, k, lroundf(v * scale) / (double)scale);
+}
+
+/* motion：一次讀加速度＋步數；compass：方位。失敗回 NULL */
 static cJSON *read_motion(void)
 {
-    if (!s_lock) s_lock = xSemaphoreCreateMutex();
-    if (!s_lock || xSemaphoreTake(s_lock, pdMS_TO_TICKS(2000)) != pdTRUE) return NULL;
     cJSON *p = NULL;
-    struct bmi2_sens_data d = { 0 };
+    float a[3];
     struct bmi2_feat_sensor_data steps = { .type = BMI2_STEP_COUNTER };
-    if (imu_up() && bmi2_get_sensor_data(&d, s_imu) == BMI2_OK) {
-        float x = d.acc.x * G_PER_LSB, y = d.acc.y * G_PER_LSB, z = d.acc.z * G_PER_LSB;
-        float pitch = atan2f(-x, sqrtf(y * y + z * z)) * 180.0f / (float)M_PI;
-        float roll = atan2f(y, z) * 180.0f / (float)M_PI;
+    if (imu_up() && read_acc(a)) {
         p = cJSON_CreateObject();
         cJSON *acc = cJSON_AddObjectToObject(p, "accel_g");
-        cJSON_AddNumberToObject(acc, "x", lroundf(x * 100) / 100.0);
-        cJSON_AddNumberToObject(acc, "y", lroundf(y * 100) / 100.0);
-        cJSON_AddNumberToObject(acc, "z", lroundf(z * 100) / 100.0);
-        cJSON_AddNumberToObject(p, "pitch_deg", roundf(pitch));
-        cJSON_AddNumberToObject(p, "roll_deg", roundf(roll));
-        cJSON_AddStringToObject(p, "orientation", orientation(x, y, z));
+        add_num(acc, "x", a[0], 100);
+        add_num(acc, "y", a[1], 100);
+        add_num(acc, "z", a[2], 100);
+        add_num(p, "pitch_deg", atan2f(a[1], a[2]) * DEG, 1);   /* 螢幕上緣抬起為正 */
+        add_num(p, "roll_deg", atan2f(a[0], sqrtf(a[1] * a[1] + a[2] * a[2])) * DEG, 1);   /* 右緣抬起為正 */
+        cJSON_AddStringToObject(p, "orientation", orientation(a));
         if (bmi270_get_feature_data(&steps, 1, s_imu) == BMI2_OK) {
             cJSON_AddNumberToObject(p, "steps", steps.sens_data.step_counter_output);
         }
     }
-    xSemaphoreGive(s_lock);
     return p;
 }
 
-// ---- Muse 指令（非同步：第一次要上傳約 8 KB 初始化韌體） ----
+static cJSON *read_compass(void)
+{
+    float a[3], m[3];
+    bool cal = false;
+    if (!imu_up() || !read_acc(a) || !read_mag(m, &cal)) return NULL;
+    float h = heading_deg(a, m);
+    cJSON *p = cJSON_CreateObject();
+    add_num(p, "heading_deg", h, 1);
+    cJSON_AddStringToObject(p, "direction", compass_point(h));
+    cJSON_AddBoolToObject(p, "calibrated", cal);
+    cJSON *f = cJSON_AddObjectToObject(p, "field_ut");
+    add_num(f, "x", m[0], 10);
+    add_num(f, "y", m[1], 10);
+    add_num(f, "z", m[2], 10);
+    return p;
+}
+
+// ---- 工作 task（第一次要上傳初始化韌體，不在呼叫端做） ----
+
+typedef enum { JOB_MOTION, JOB_COMPASS, JOB_SHOW_MOTION, JOB_SHOW_COMPASS } job_kind_t;
 
 typedef struct {
-    char request_id[64];
+    job_kind_t kind;
+    char request_id[64];   /* 空：序列埠或畫面 */
     uint64_t session_generation;
 } job_t;
 static QueueHandle_t s_jobs;
 
-static cJSON *result(cJSON *payload)
+static cJSON *result(cJSON *payload, const char *what)
 {
     cJSON *r = cJSON_CreateObject();
     cJSON_AddBoolToObject(r, "ok", payload != NULL);
@@ -117,9 +279,34 @@ static cJSON *result(cJSON *payload)
     } else {
         cJSON *e = cJSON_AddObjectToObject(r, "error");
         cJSON_AddStringToObject(e, "code", "hardware");
-        cJSON_AddStringToObject(e, "message", "motion sensor (BMI270) not responding");
+        cJSON_AddStringToObject(e, "message", what);
     }
     return r;
+}
+
+static void show(job_kind_t kind)
+{
+    if (kind == JOB_SHOW_MOTION) {
+        cJSON *p = read_motion();
+        if (!p) {
+            muse_state_set_caption("六軸感測器沒有回應");
+        } else {
+            muse_state_set_caption("%s\n俯仰 %d°  翻滾 %d°", orientation_zh(cJSON_GetObjectItem(p, "orientation")->valuestring),
+                                   cJSON_GetObjectItem(p, "pitch_deg")->valueint,
+                                   cJSON_GetObjectItem(p, "roll_deg")->valueint);
+        }
+        cJSON_Delete(p);
+        return;
+    }
+    cJSON *p = read_compass();
+    if (!p) {
+        muse_state_set_caption("指南針沒有回應");
+    } else {
+        muse_state_set_caption("方位 %d° %s%s", cJSON_GetObjectItem(p, "heading_deg")->valueint,
+                               cJSON_GetObjectItem(p, "direction")->valuestring,
+                               cJSON_IsTrue(cJSON_GetObjectItem(p, "calibrated")) ? "" : "\n（未校正：拿著轉一圈）");
+    }
+    cJSON_Delete(p);
 }
 
 static void worker(void *arg)
@@ -127,63 +314,84 @@ static void worker(void *arg)
     (void)arg;
     for (job_t job;;) {
         if (xQueueReceive(s_jobs, &job, portMAX_DELAY) != pdTRUE) continue;
-        cJSON *p = read_motion();
-        if (job.request_id[0]) {
-            noise_ctrl_send_command_result(job.session_generation, job.request_id, result(p));
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (job.kind == JOB_SHOW_MOTION || job.kind == JOB_SHOW_COMPASS) {
+            show(job.kind);
+            xSemaphoreGive(s_lock);
             continue;
         }
-        char *txt = p ? cJSON_PrintUnformatted(p) : NULL;   /* 序列埠 >imu */
-        printf("@imu %s\n", txt ? txt : "{\"ok\":false}");
+        bool compass = job.kind == JOB_COMPASS;
+        cJSON *p = compass ? read_compass() : read_motion();
+        xSemaphoreGive(s_lock);
+        if (job.request_id[0]) {
+            noise_ctrl_send_command_result(job.session_generation, job.request_id,
+                                           result(p, compass ? "compass (BMM150) not responding"
+                                                             : "motion sensor (BMI270) not responding"));
+            continue;
+        }
+        char *txt = p ? cJSON_PrintUnformatted(p) : NULL;   /* 序列埠 */
+        printf("@%s %s\n", compass ? "compass" : "imu", txt ? txt : "{\"ok\":false}");
         free(txt);
         cJSON_Delete(p);
     }
 }
 
-static bool worker_up(void)
+static bool post(job_kind_t kind, const char *request_id, uint64_t gen)
 {
-    if (s_jobs) return true;
-    s_jobs = xQueueCreate(2, sizeof(job_t));
-    // stack 放 PSRAM：這個 task 不寫 flash
-    if (!s_jobs || xTaskCreatePinnedToCoreWithCaps(worker, "imu_cmd", 4096, NULL, 4, NULL, tskNO_AFFINITY,
-                                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
-        if (s_jobs) vQueueDelete(s_jobs);
-        s_jobs = NULL;
-        return false;
+    if (!s_jobs) {
+        s_lock = xSemaphoreCreateMutex();
+        s_jobs = xQueueCreate(3, sizeof(job_t));
+        // stack 放 PSRAM：這個 task 不寫 flash
+        if (!s_lock || !s_jobs ||
+            xTaskCreatePinnedToCoreWithCaps(worker, "imu_cmd", 4096, NULL, 4, NULL, tskNO_AFFINITY,
+                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+            ESP_LOGE(TAG, "worker start failed");
+            return false;   /* ponytail: 半初始化就放著，之後每次都回失敗 */
+        }
     }
-    return true;
+    job_t job = { .kind = kind, .session_generation = gen };
+    if (request_id) strlcpy(job.request_id, request_id, sizeof(job.request_id));
+    return xQueueSend(s_jobs, &job, 0) == pdTRUE;
 }
+
+// ---- 對外 ----
 
 bool imu_commands_handles(const char *command)
 {
-    return command && !strcmp(command, "motion.read");
+    return command && (!strcmp(command, "motion.read") || !strcmp(command, "compass.read"));
+}
+
+static void add(cJSON *commands, const char *name, const char *desc)
+{
+    cJSON *c = cJSON_CreateObject();
+    cJSON_AddStringToObject(c, "description", desc);
+    cJSON_AddItemToObject(c, "required", cJSON_CreateObject());
+    cJSON_AddItemToObject(c, "optional", cJSON_CreateObject());
+    cJSON_AddNumberToObject(c, "timeout_ms", 10000);
+    cJSON_AddItemToObject(commands, name, c);
 }
 
 void imu_commands_register(cJSON *commands)
 {
-    cJSON *c = cJSON_CreateObject();
-    cJSON_AddStringToObject(c, "description",
-                            "Read the device's motion sensor: acceleration in g, pitch and roll in degrees, "
-                            "how it is lying (face_up, face_down, upright, upside_down, on_left_side, "
-                            "on_right_side) and the step count since the sensor started.");
-    cJSON_AddItemToObject(c, "required", cJSON_CreateObject());
-    cJSON_AddItemToObject(c, "optional", cJSON_CreateObject());
-    cJSON_AddNumberToObject(c, "timeout_ms", 10000);
-    cJSON_AddItemToObject(commands, "motion.read", c);
+    add(commands, "motion.read",
+        "Read the device's motion sensor: acceleration in g, pitch (top edge up is positive) and roll "
+        "(right edge up is positive) in degrees, how it is lying (face_up, face_down, upright, "
+        "upside_down, on_left_side, on_right_side) and the step count since the sensor started.");
+    add(commands, "compass.read",
+        "Read the compass: heading in degrees clockwise from magnetic north that the top of the screen "
+        "points to (or, held upright facing the user, the direction the user faces), the compass "
+        "point in Chinese, and whether it is calibrated. If not calibrated, ask the user to turn the "
+        "device around once in the air and read again.");
 }
 
 cJSON *imu_commands_handle(const char *command, const cJSON *params, const char *request_id,
                            uint64_t session_generation)
 {
-    (void)command;
     (void)params;
-    job_t job = { .session_generation = session_generation };
-    if (!request_id || strlen(request_id) >= sizeof(job.request_id)) {
-        cJSON *r = result(NULL);
-        return r;
-    }
-    strcpy(job.request_id, request_id);
-    if (!worker_up() || xQueueSend(s_jobs, &job, 0) != pdTRUE) {
-        return result(NULL);
+    bool compass = !strcmp(command, "compass.read");
+    if (!request_id || strlen(request_id) >= sizeof(((job_t *)0)->request_id) ||
+        !post(compass ? JOB_COMPASS : JOB_MOTION, request_id, session_generation)) {
+        return result(NULL, "sensor busy or unavailable");
     }
     cJSON *async = cJSON_CreateObject();
     cJSON_AddBoolToObject(async, "_async", true);
@@ -192,10 +400,15 @@ cJSON *imu_commands_handle(const char *command, const cJSON *params, const char 
 
 bool imu_console_command(const char *line)
 {
-    if (strcmp(line, "imu") != 0) return false;
-    job_t job = { 0 };   /* request_id 空＝印到序列埠 */
-    if (!worker_up() || xQueueSend(s_jobs, &job, 0) != pdTRUE) printf("@imu {\"ok\":false}\n");
-    return true;
+    if (!strcmp(line, "imu")) return post(JOB_MOTION, NULL, 0) || printf("@imu {\"ok\":false}\n");
+    if (!strcmp(line, "compass")) return post(JOB_COMPASS, NULL, 0) || printf("@compass {\"ok\":false}\n");
+    return false;
+}
+
+/* 板子的搖桿左右（board_meowkit_s3.c 以 weak 符號呼叫）：-1 左＝角度、1 右＝方位 */
+void meowkit_joystick_side(int dir)
+{
+    post(dir < 0 ? JOB_SHOW_MOTION : JOB_SHOW_COMPASS, NULL, 0);
 }
 
 #endif  // CONFIG_MEOWKIT_IMU

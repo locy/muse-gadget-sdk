@@ -109,6 +109,7 @@ static i2c_master_dev_handle_t s_tp, s_rtc;
 static led_strip_handle_t s_led;
 static int s_led_mode = -1;
 static void rtc_load(void);
+void meowkit_joystick_side(int dir) __attribute__((weak));
 
 static esp_err_t reg_write(i2c_master_dev_handle_t dev, uint8_t reg, uint8_t val)
 {
@@ -558,8 +559,15 @@ static unsigned poll_buttons(void)
         muse_ui_show_volume_hint(v);
         muse_voice_request_chirp();
     }
-    if (muse_gpio_button_poll(&s_left) & MUSE_BTN_TALK_PRESS) ev |= MUSE_BTN_LEFT;
-    if (muse_gpio_button_poll(&s_right) & MUSE_BTN_TALK_PRESS) ev |= MUSE_BTN_RIGHT;
+    /* 搖桿左／右：main/imu_commands.c 在畫面顯示角度／方位（沒編進來就照送方向鍵） */
+    if (muse_gpio_button_poll(&s_left) & MUSE_BTN_TALK_PRESS) {
+        if (meowkit_joystick_side) meowkit_joystick_side(-1); else ev |= MUSE_BTN_LEFT;
+        muse_state_poke();
+    }
+    if (muse_gpio_button_poll(&s_right) & MUSE_BTN_TALK_PRESS) {
+        if (meowkit_joystick_side) meowkit_joystick_side(1); else ev |= MUSE_BTN_RIGHT;
+        muse_state_poke();
+    }
     unsigned b = muse_gpio_button_poll(&s_b);
     int64_t now = esp_timer_get_time();
     if (b & MUSE_BTN_TALK_PRESS) {
