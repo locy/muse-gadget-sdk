@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""經 eink-devtools relay（RFC2217）把本機檔案寫進 MeowKit 的 microSD。
+"""經 USB 序列埠把本機檔案寫進 MeowKit 的 microSD（大小＋CRC32 驗證後才改名生效）。
 
-用法：python3 sdput.py <本機檔> <SD 相對路徑> [--port 4103]
+用法：python3 sdput.py <本機檔> <SD 相對路徑> [--port /dev/ttyACM0]
+--port 可給序列埠裝置、pyserial URL（如 rfc2217://host:4103），或純數字＝本機 RFC2217 埠號。
 韌體端指令見 main/sdk_token_console.c（>sdopen / >sdput / >sdclose）。
 """
 import argparse
@@ -34,11 +35,12 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("src")
     ap.add_argument("dst")
-    ap.add_argument("--port", type=int, default=4103)
+    ap.add_argument("--port", default="/dev/ttyACM0", help="serial device, pyserial URL, or a local RFC2217 port number")
     a = ap.parse_args()
     data = open(a.src, "rb").read()
 
-    s = serial.serial_for_url(f"rfc2217://127.0.0.1:{a.port}", do_not_open=True, timeout=0.05)
+    url = f"rfc2217://127.0.0.1:{a.port}" if a.port.isdigit() else a.port
+    s = serial.serial_for_url(url, do_not_open=True, timeout=0.05)
     s.dtr = False  # 不要觸發重開或下載模式
     s.rts = False
     s.open()

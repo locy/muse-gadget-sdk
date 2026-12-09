@@ -14,6 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
+> **MeowKit-S3 port** — see [MEOWKIT.md](MEOWKIT.md) (繁體中文) ｜ [MEOWKIT.en.md](MEOWKIT.en.md) (English) ｜ [MEOWKIT.zh-CN.md](MEOWKIT.zh-CN.md) (简体中文). Unofficial, not affiliated with Meta.
+
 # Muse Gadgets
 
 <p align="center">

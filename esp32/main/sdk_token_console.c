@@ -18,6 +18,10 @@
 #include "muse_local_press.h"
 #include "muse_restart.h"
 #include "sdk_token_console.h"
+#include "sdkconfig.h"
+#if CONFIG_MEOWKIT_NFC
+#include "nfc_commands.h"
+#endif
 
 #include <ctype.h>
 #include "imu_commands.h"
@@ -216,6 +220,9 @@ static bool sd_command(const char *line) {
 #endif
 
 bool sdk_token_console_command(const char *line) {
+#if CONFIG_MEOWKIT_NFC
+    if (nfc_commands_console(line)) return true;   // >nfc：NFC 讀卡測試
+#endif
     if (proxy_command(line)) return true;
 #if CONFIG_MUSE_CJK_FONT_SD
     if (sd_command(line)) return true;

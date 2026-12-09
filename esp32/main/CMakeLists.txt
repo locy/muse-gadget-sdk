@@ -23,6 +23,8 @@ set(GADGET_SRCS
     "ir_commands.c"
     "imu_commands.c"
     "wifi_voice.c"
+    "nfc_commands.c"   # CONFIG_MEOWKIT_NFC（未經硬體測試，預設關）
+    "st25r3916.c"
     "ble_coex.c"
     "pipeline_bench.cpp"
     "ghash32.c"
@@ -67,6 +69,7 @@ endif()
 
 set(GADGET_REQUIRES
     esp_driver_rmt   # MeowKit 紅外線（ir_commands.c）
+    esp_driver_i2c   # MeowKit NFC（st25r3916.c）
     nvs_flash
     network_proxy
     muse_restart
