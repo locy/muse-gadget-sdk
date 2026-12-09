@@ -33,6 +33,11 @@
 #include <sys/stat.h>
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
+#include <sys/time.h>
+#include <time.h>
+#include "led_strip.h"
+#include "muse_state.h"
+#include "muse_clock.h"
 #include "muse_settings.h"
 #include "muse_ui.h"
 #include "muse_voice.h"
@@ -87,6 +92,11 @@ static const char *TAG = "board";
 #define B_GPIO GPIO_NUM_4       /* B：短按＝aux（觸控板子上是螢幕開關）；長按 3 秒由 meowkit_dualboot 切回 FeralCat */
 #define B_TAP_US 1000000        /* 放開前按住不到 1 秒才算短按 */
 #define FT6336_ADDR 0x38        /* 觸控 */
+#define PCF8563_ADDR 0x51       /* RTC：跟原廠／FeralCat 一樣存本地時間 */
+#define RTC_DEFAULT_OFFSET_MIN (8 * 60)   /* 手機沒設時區時：Asia/Taipei */
+#define LED_GPIO GPIO_NUM_38    /* WS2812B-2020 單顆 */
+#define RTC_SAVE_US (3600LL * 1000000)
+#define TIME_VALID 1767225600   /* 2026-01-01：比這早＝還沒對時 */
 
 static i2c_master_bus_handle_t s_i2c;
 static i2c_master_dev_handle_t s_axp, s_pca;
@@ -95,7 +105,10 @@ static esp_lcd_panel_io_handle_t s_io;
 static esp_lcd_panel_handle_t s_panel;
 static muse_gpio_button_t s_talk, s_up, s_down, s_left, s_right, s_b;
 static int64_t s_b_down_us;
-static i2c_master_dev_handle_t s_tp;
+static i2c_master_dev_handle_t s_tp, s_rtc;
+static led_strip_handle_t s_led;
+static int s_led_mode = -1;
+static void rtc_load(void);
 
 static esp_err_t reg_write(i2c_master_dev_handle_t dev, uint8_t reg, uint8_t val)
 {
@@ -175,12 +188,124 @@ static esp_err_t init(void)
     if (add_dev(FT6336_ADDR, &s_tp) != ESP_OK || reg_write(s_tp, 0xFE, 0x07) != ESP_OK) {
         ESP_LOGW(TAG, "FT6336 touch not responding");
     }
+    rtc_load();
     ESP_RETURN_ON_ERROR(muse_gpio_button_init(&s_talk, TALK_GPIO), TAG, "talk button");
     ESP_RETURN_ON_ERROR(muse_gpio_button_init(&s_up, UP_GPIO), TAG, "joystick up");
     ESP_RETURN_ON_ERROR(muse_gpio_button_init(&s_down, DOWN_GPIO), TAG, "joystick down");
     ESP_RETURN_ON_ERROR(muse_gpio_button_init(&s_left, LEFT_GPIO), TAG, "joystick left");
     ESP_RETURN_ON_ERROR(muse_gpio_button_init(&s_right, RIGHT_GPIO), TAG, "joystick right");
     return muse_gpio_button_init(&s_b, B_GPIO);
+}
+
+/* ---- PCF8563：跟原廠／FeralCat 一樣存本地時間。開機時 Muse 時鐘還沒對時就由它設定；
+ * 之後每小時把 Muse 時鐘（手機同步的時間與時區）寫回 ---- */
+static int from_bcd(uint8_t v) { return (v >> 4) * 10 + (v & 0x0F); }
+static uint8_t to_bcd(int v) { return (uint8_t)((v / 10) << 4 | v % 10); }
+
+/* Muse 的 UTC 偏移（分鐘）；手機沒設過（0）就當台灣 +8。
+ * ponytail: 真的在 UTC+0 的使用者會被當成 +8，要支援再加旗標 */
+static int16_t clock_offset_min(void)
+{
+    int64_t ms;
+    int16_t off;
+    uint8_t fl;
+    muse_clock_get(&ms, &off, &fl);
+    return off ? off : RTC_DEFAULT_OFFSET_MIN;
+}
+
+static void rtc_load(void)
+{
+    uint8_t reg = 0x02, b[7];
+    if (add_dev(PCF8563_ADDR, &s_rtc) != ESP_OK
+        || i2c_master_transmit_receive(s_rtc, &reg, 1, b, sizeof(b), 50) != ESP_OK) {
+        ESP_LOGW(TAG, "PCF8563 RTC not responding");
+        s_rtc = NULL;
+        return;
+    }
+    if (b[0] & 0x80) {   /* VL：掉過電，時間不可信 */
+        ESP_LOGW(TAG, "RTC lost power; set the time from the Muse app");
+        return;
+    }
+    struct tm t = {
+        .tm_sec = from_bcd(b[0] & 0x7F), .tm_min = from_bcd(b[1] & 0x7F), .tm_hour = from_bcd(b[2] & 0x3F),
+        .tm_mday = from_bcd(b[3] & 0x3F), .tm_mon = from_bcd(b[5] & 0x1F) - 1, .tm_year = from_bcd(b[6]) + 100,
+    };
+    struct tm probe;
+    if (muse_clock_local(&probe)) {
+        return;   /* 軟體重開：Muse 時鐘還有效，不用 RTC 覆蓋 */
+    }
+    int16_t off = clock_offset_min();
+    time_t utc = mktime(&t) - off * 60;   /* 開機時尚未設 TZ，mktime 當 UTC 算 */
+    if (utc < TIME_VALID) {
+        return;
+    }
+    muse_clock_set((int64_t)utc * 1000, true, off, false, 0, false);
+    ESP_LOGI(TAG, "clock from RTC: %04d-%02d-%02d %02d:%02d:%02d (UTC%+d min)", t.tm_year + 1900, t.tm_mon + 1,
+             t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, off);
+}
+
+/* 把 Muse 時鐘的本地時間寫進 RTC（序列埠 >clock= 設完時間後也會呼叫） */
+void meowkit_rtc_save_now(void)
+{
+    struct tm t;
+    if (!s_rtc || !muse_clock_local(&t)) {
+        return;
+    }
+    uint8_t b[8] = { 0x02, to_bcd(t.tm_sec), to_bcd(t.tm_min), to_bcd(t.tm_hour), to_bcd(t.tm_mday),
+                     (uint8_t)t.tm_wday, to_bcd(t.tm_mon + 1), to_bcd(t.tm_year % 100) };
+    if (i2c_master_transmit(s_rtc, b, sizeof(b), 50) == ESP_OK) {
+        ESP_LOGI(TAG, "RTC set to %04d-%02d-%02d %02d:%02d:%02d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday,
+                 t.tm_hour, t.tm_min, t.tm_sec);
+    }
+}
+
+static void rtc_save_hourly(void)
+{
+    static int64_t s_next_us = 600LL * 1000000;   /* 開機 10 分鐘後第一次 */
+    int64_t now_us = esp_timer_get_time();
+    if (now_us >= s_next_us) {
+        s_next_us = now_us + RTC_SAVE_US;
+        meowkit_rtc_save_now();
+    }
+}
+
+/* ---- WS2812：跟著 Muse 狀態亮燈；第一次要亮才建立 RMT 通道 ---- */
+static void led_update(void)
+{
+    muse_mode_t m = muse_state_mode(NULL);
+    if ((int)m == s_led_mode) {
+        return;
+    }
+    static const uint8_t kRgb[MUSE_MODE_COUNT][3] = {
+        [MUSE_MODE_LISTENING] = { 0, 24, 0 },    /* 綠：聽取中 */
+        [MUSE_MODE_THINKING] = { 0, 0, 28 },     /* 藍：思考中 */
+        [MUSE_MODE_SPEAKING] = { 0, 14, 18 },    /* 青：說話中 */
+        [MUSE_MODE_ERROR] = { 28, 0, 0 },        /* 紅：錯誤 */
+    };
+    const uint8_t *c = (unsigned)m < MUSE_MODE_COUNT ? kRgb[m] : kRgb[MUSE_MODE_IDLE];
+    bool on = c[0] || c[1] || c[2];
+    if (!s_led && on) {
+        const led_strip_config_t sc = {
+            .strip_gpio_num = LED_GPIO, .max_leds = 1, .led_model = LED_MODEL_WS2812,
+            .color_component_format = LED_STRIP_COLOR_COMPONENT_FMT_GRB,
+        };
+        const led_strip_rmt_config_t rc = { .clk_src = RMT_CLK_SRC_DEFAULT, .resolution_hz = 10 * 1000 * 1000 };
+        if (led_strip_new_rmt_device(&sc, &rc, &s_led) != ESP_OK) {
+            s_led = NULL;
+            s_led_mode = m;   /* 失敗就不再試 */
+            return;
+        }
+    }
+    s_led_mode = m;
+    if (!s_led) {
+        return;
+    }
+    if (on) {
+        led_strip_set_pixel(s_led, 0, c[0], c[1], c[2]);
+        led_strip_refresh(s_led);
+    } else {
+        led_strip_clear(s_led);
+    }
 }
 
 /* FT6336 → LVGL。面板原生直向 240x320，畫面橫放：XY 對調、X 反向（原廠 CTP_HORIZON） */
@@ -421,6 +546,7 @@ static void audio_power(bool on)
 
 static unsigned poll_buttons(void)
 {
+    led_update();
     unsigned ev = muse_gpio_button_poll(&s_talk);
     /* 觸控板子用觸控設定頁、沒有按鍵選單：搖桿上／下改成調音量（同 xiaozhi），每格 10% */
     int step = (muse_gpio_button_poll(&s_up) & MUSE_BTN_TALK_PRESS ? 10 : 0)
@@ -491,6 +617,7 @@ static esp_err_t read_power(muse_power_t *out)
         out->battery_mv = ((hi << 4) | (lo & 0x0F)) * 11 / 10;   /* 12 bit，1.1 mV/LSB */
         out->battery_pct = battery_pct_from_mv(out->battery_mv);
     }
+    rtc_save_hourly();   /* read_power 本來就定期被呼叫，順便 */
     static uint16_t s_last = 0xFFFF;   /* USB／充電／電池有變化才印，電量每 10% 印一次 */
     uint16_t key = (st & 0xA0) | (chg & 0x60) | (out->battery_pct / 10 & 0x0F) << 8;
     if (key != s_last) {

@@ -33,7 +33,7 @@ dependencies:
   espressif/led_strip:
     version: "~3.0"
     rules:
-      - if: "$CONFIG{MUSE_BOARD_ID} == \"dfrobot_unihiker_k10\""
+      - if: "$CONFIG{MUSE_BOARD_ID} in [\"dfrobot_unihiker_k10\", \"meowkit_s3\"]"
   lvgl/lvgl:
     version: "9.6.0"
     public: true

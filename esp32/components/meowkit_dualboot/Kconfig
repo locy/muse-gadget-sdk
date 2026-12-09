@@ -14,4 +14,8 @@ menu "MeowKit dual-boot"
         bool "Muse commands for MeowKit's infrared (ir.learn/send/list/delete; TX GPIO7, RX GPIO5, signals on microSD)"
         depends on MUSE_CJK_FONT_SD
         default n
+    config MEOWKIT_IMU
+        bool "Muse command motion.read from MeowKit's BMI270 (I2C 0x68)"
+        depends on MUSE_BOARD_MEOWKIT_S3
+        default n
 endmenu

@@ -20,6 +20,7 @@
 #include "sdk_token_console.h"
 
 #include <ctype.h>
+#include "imu_commands.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -149,6 +150,18 @@ static bool sd_path_ok(const char *rel) {
     return true;
 }
 
+/* >rtc.save：把目前的 Muse 時間寫進 RTC（先用既有的 >clock= 校正，工作台用） */
+void meowkit_rtc_save_now(void);
+static bool clock_command(const char *line)
+{
+    if (strcmp(line, "rtc.save") != 0) {
+        return false;
+    }
+    meowkit_rtc_save_now();
+    printf("@rtc ok\n");
+    return true;
+}
+
 static bool sd_command(const char *line) {
     if (!strncmp(line, "sdopen=", 7)) {
         const char *rel = line + 7;
@@ -206,6 +219,10 @@ bool sdk_token_console_command(const char *line) {
     if (proxy_command(line)) return true;
 #if CONFIG_MUSE_CJK_FONT_SD
     if (sd_command(line)) return true;
+    if (clock_command(line)) return true;
+#endif
+#if CONFIG_MEOWKIT_IMU
+    if (imu_console_command(line)) return true;
 #endif
     if (!strcmp(line, "version")) {
         // The web flasher reads the version back before it says Done.

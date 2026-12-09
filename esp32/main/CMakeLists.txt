@@ -21,6 +21,7 @@ set(GADGET_SRCS
     "ble_client.c"
     "ble_commands.c"
     "ir_commands.c"
+    "imu_commands.c"
     "ble_coex.c"
     "pipeline_bench.cpp"
     "ghash32.c"
