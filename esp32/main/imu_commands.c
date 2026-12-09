@@ -50,9 +50,32 @@ static struct {
     int16_t z2, z3, z4;
     uint16_t z1, xyz1;
 } s_trim;
-/* 硬鐵校正：轉一圈記下各軸極值，中心即偏移。ponytail: 只放 RAM，重開要再轉一圈 */
-static float s_mag_min[3] = { 1e9f, 1e9f, 1e9f }, s_mag_max[3] = { -1e9f, -1e9f, -1e9f };
+/* 硬鐵校正：校正模式 15 秒內記下各軸極值，中心即偏移；存 SD 卡，開機讀回 */
+#define CAL_PATH "/sdcard/muse/compass.cal"
+#define CAL_SECONDS 15
+static float s_off[3];
+static bool s_cal;
 
+static void cal_load(void)
+{
+    FILE *f = fopen(CAL_PATH, "r");
+    if (!f) return;
+    s_cal = fscanf(f, "%f %f %f", &s_off[0], &s_off[1], &s_off[2]) == 3;
+    fclose(f);
+    if (s_cal) ESP_LOGI(TAG, "compass calibration loaded");
+}
+
+static void cal_save(void)
+{
+    FILE *f = fopen(CAL_PATH ".tmp", "w");
+    if (!f) return;
+    bool ok = fprintf(f, "%.2f %.2f %.2f\n", s_off[0], s_off[1], s_off[2]) > 0;
+    ok = fclose(f) == 0 && ok;
+    remove(CAL_PATH);   /* FAT 的 rename 不覆蓋 */
+    if (!ok || rename(CAL_PATH ".tmp", CAL_PATH) != 0) ESP_LOGW(TAG, "compass calibration not saved");
+}
+
+static bool imu_up(void);
 static int8_t aux_rd(uint8_t reg, uint8_t *d, uint16_t n) { return bmi270_aux_read(s_imu, reg, d, n); }
 static int8_t aux_wr(uint8_t reg, uint8_t v) { return bmi270_aux_write(s_imu, reg, &v, 1); }
 
@@ -92,6 +115,7 @@ static bool bmm150_up(void)
     aux_wr(0x51, 0x04);
     aux_wr(0x52, 0x0E);
     aux_wr(0x4C, 0x00);
+    cal_load();
     ESP_LOGI(TAG, "BMM150 ready");
     return true;
 }
@@ -115,8 +139,17 @@ static float comp_z(int16_t raw, uint16_t rhall)
     return ((z0 * 131072.0f - (float)s_trim.z3 * z1) / (z4 * 4.0f)) / 16.0f;
 }
 
-/* µT，螢幕座標，已扣硬鐵偏移 */
+/* µT，螢幕座標；raw 為 true 時不扣硬鐵偏移（校正模式用） */
+static bool read_mag_raw(float m[3], bool raw_only);
+
 static bool read_mag(float m[3], bool *calibrated)
+{
+    if (!read_mag_raw(m, false)) return false;
+    *calibrated = s_cal;
+    return true;
+}
+
+static bool read_mag_raw(float m[3], bool raw_only)
 {
     uint8_t d[8];
     if (!s_mag_ok || aux_rd(0x42, d, 8) != BMI2_OK) return false;
@@ -125,17 +158,43 @@ static bool read_mag(float m[3], bool *calibrated)
     uint16_t rhall = (uint16_t)(d[7] << 8 | d[6]) >> 2;
     float raw[3] = { comp_xy(x, rhall, s_trim.x1, s_trim.x2), comp_xy(y, rhall, s_trim.y1, s_trim.y2),
                      comp_z(z, rhall) };
-    bool cal = true;
     for (int i = 0; i < 3; i++) {
         if (isnan(raw[i])) return false;
-        raw[i] *= kMagSign[i];
-        if (raw[i] < s_mag_min[i]) s_mag_min[i] = raw[i];
-        if (raw[i] > s_mag_max[i]) s_mag_max[i] = raw[i];
-        bool spread = s_mag_max[i] - s_mag_min[i] > 30.0f;   /* 地磁約 25-65 µT，轉過一圈才夠寬 */
-        cal = cal && spread;
-        m[i] = spread ? raw[i] - (s_mag_max[i] + s_mag_min[i]) / 2 : raw[i];
+        m[i] = raw[i] * kMagSign[i] - (raw_only || !s_cal ? 0 : s_off[i]);
     }
-    *calibrated = cal;
+    return true;
+}
+
+/* 校正模式：CAL_SECONDS 秒、10 Hz 取樣，畫面倒數；三軸都轉過（極差 > 30 µT，地磁約 45 µT）才採用 */
+static bool calibrate(void)
+{
+    float lo[3] = { 1e9f, 1e9f, 1e9f }, hi[3] = { -1e9f, -1e9f, -1e9f }, m[3];
+    if (!imu_up() || !s_mag_ok) return false;
+    for (int t = 0; t < CAL_SECONDS * 10; t++) {
+        if (t % 10 == 0) {
+            muse_state_set_caption("指南針校正中 %d 秒\n拿著在空中轉圈、翻面", CAL_SECONDS - t / 10);
+            muse_state_poke();
+        }
+        if (read_mag_raw(m, true)) {
+            for (int i = 0; i < 3; i++) {
+                if (m[i] < lo[i]) lo[i] = m[i];
+                if (m[i] > hi[i]) hi[i] = m[i];
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    for (int i = 0; i < 3; i++) {
+        if (hi[i] - lo[i] < 30.0f) {
+            ESP_LOGW(TAG, "calibration: axis %d only spread %.0f uT", i, hi[i] - lo[i]);
+            muse_state_set_caption("校正不完整：請轉大一點、每一面都翻到");
+            return false;
+        }
+    }
+    for (int i = 0; i < 3; i++) s_off[i] = (hi[i] + lo[i]) / 2;
+    s_cal = true;
+    cal_save();
+    ESP_LOGI(TAG, "compass calibrated: offset %.1f %.1f %.1f uT", s_off[0], s_off[1], s_off[2]);
+    muse_state_set_caption("指南針校正完成");
     return true;
 }
 
@@ -261,7 +320,7 @@ static cJSON *read_compass(void)
 
 // ---- 工作 task（第一次要上傳初始化韌體，不在呼叫端做） ----
 
-typedef enum { JOB_MOTION, JOB_COMPASS, JOB_SHOW_MOTION, JOB_SHOW_COMPASS } job_kind_t;
+typedef enum { JOB_MOTION, JOB_COMPASS, JOB_CALIBRATE, JOB_SHOW_MOTION, JOB_SHOW_COMPASS } job_kind_t;
 
 typedef struct {
     job_kind_t kind;
@@ -298,6 +357,10 @@ static void show(job_kind_t kind)
         cJSON_Delete(p);
         return;
     }
+    if (imu_up() && s_mag_ok && !s_cal) {
+        calibrate();   /* 還沒校正過：直接進校正模式 */
+        return;
+    }
     cJSON *p = read_compass();
     if (!p) {
         muse_state_set_caption("指南針沒有回應");
@@ -320,13 +383,20 @@ static void worker(void *arg)
             xSemaphoreGive(s_lock);
             continue;
         }
-        bool compass = job.kind == JOB_COMPASS;
-        cJSON *p = compass ? read_compass() : read_motion();
+        bool compass = job.kind == JOB_COMPASS || job.kind == JOB_CALIBRATE;
+        cJSON *p;
+        if (job.kind == JOB_CALIBRATE) {
+            p = calibrate() ? read_compass() : NULL;
+        } else {
+            p = compass ? read_compass() : read_motion();
+        }
         xSemaphoreGive(s_lock);
         if (job.request_id[0]) {
             noise_ctrl_send_command_result(job.session_generation, job.request_id,
-                                           result(p, compass ? "compass (BMM150) not responding"
-                                                             : "motion sensor (BMI270) not responding"));
+                                           result(p, job.kind == JOB_CALIBRATE
+                                                         ? "calibration incomplete: turn it more, every side"
+                                                     : compass ? "compass (BMM150) not responding"
+                                                               : "motion sensor (BMI270) not responding"));
             continue;
         }
         char *txt = p ? cJSON_PrintUnformatted(p) : NULL;   /* 序列埠 */
@@ -358,16 +428,17 @@ static bool post(job_kind_t kind, const char *request_id, uint64_t gen)
 
 bool imu_commands_handles(const char *command)
 {
-    return command && (!strcmp(command, "motion.read") || !strcmp(command, "compass.read"));
+    return command && (!strcmp(command, "motion.read") || !strcmp(command, "compass.read") ||
+                       !strcmp(command, "compass.calibrate"));
 }
 
-static void add(cJSON *commands, const char *name, const char *desc)
+static void add(cJSON *commands, const char *name, const char *desc, int timeout_ms)
 {
     cJSON *c = cJSON_CreateObject();
     cJSON_AddStringToObject(c, "description", desc);
     cJSON_AddItemToObject(c, "required", cJSON_CreateObject());
     cJSON_AddItemToObject(c, "optional", cJSON_CreateObject());
-    cJSON_AddNumberToObject(c, "timeout_ms", 10000);
+    cJSON_AddNumberToObject(c, "timeout_ms", timeout_ms);
     cJSON_AddItemToObject(commands, name, c);
 }
 
@@ -376,21 +447,27 @@ void imu_commands_register(cJSON *commands)
     add(commands, "motion.read",
         "Read the device's motion sensor: acceleration in g, pitch (top edge up is positive) and roll "
         "(right edge up is positive) in degrees, how it is lying (face_up, face_down, upright, "
-        "upside_down, on_left_side, on_right_side) and the step count since the sensor started.");
+        "upside_down, on_left_side, on_right_side) and the step count since the sensor started.", 10000);
     add(commands, "compass.read",
         "Read the compass: heading in degrees clockwise from magnetic north that the top of the screen "
         "points to (or, held upright facing the user, the direction the user faces), the compass "
-        "point in Chinese, and whether it is calibrated. If not calibrated, ask the user to turn the "
-        "device around once in the air and read again.");
+        "point in Chinese, and whether it is calibrated. If not calibrated, use compass.calibrate.", 10000);
+    add(commands, "compass.calibrate",
+        "Calibrate the compass: for 15 seconds the user must turn the device around in the air, "
+        "flipping it over every side (the screen counts down). Tell the user to do so before calling. "
+        "Returns the heading afterwards, or an error if it wasn't turned enough. Saved on the microSD.",
+        30000);
 }
 
 cJSON *imu_commands_handle(const char *command, const cJSON *params, const char *request_id,
                            uint64_t session_generation)
 {
     (void)params;
-    bool compass = !strcmp(command, "compass.read");
+    job_kind_t kind = !strcmp(command, "compass.calibrate") ? JOB_CALIBRATE
+                      : !strcmp(command, "compass.read")    ? JOB_COMPASS
+                                                            : JOB_MOTION;
     if (!request_id || strlen(request_id) >= sizeof(((job_t *)0)->request_id) ||
-        !post(compass ? JOB_COMPASS : JOB_MOTION, request_id, session_generation)) {
+        !post(kind, request_id, session_generation)) {
         return result(NULL, "sensor busy or unavailable");
     }
     cJSON *async = cJSON_CreateObject();
@@ -402,6 +479,7 @@ bool imu_console_command(const char *line)
 {
     if (!strcmp(line, "imu")) return post(JOB_MOTION, NULL, 0) || printf("@imu {\"ok\":false}\n");
     if (!strcmp(line, "compass")) return post(JOB_COMPASS, NULL, 0) || printf("@compass {\"ok\":false}\n");
+    if (!strcmp(line, "compass.cal")) return post(JOB_CALIBRATE, NULL, 0) || printf("@compass {\"ok\":false}\n");
     return false;
 }
 

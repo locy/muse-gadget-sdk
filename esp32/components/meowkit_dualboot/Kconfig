@@ -18,4 +18,8 @@ menu "MeowKit dual-boot"
         bool "Muse command motion.read from MeowKit's BMI270 (I2C 0x68)"
         depends on MUSE_BOARD_MEOWKIT_S3
         default n
+    config MEOWKIT_WIFI_VOICE
+        bool "Muse commands to list/scan/switch/forget SAVED Wi-Fi networks by voice"
+        depends on MUSE_BOARD_MEOWKIT_S3
+        default n
 endmenu

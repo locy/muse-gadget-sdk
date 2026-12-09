@@ -17,6 +17,7 @@
 #include "ble_commands.h"
 #include "ir_commands.h"
 #include "imu_commands.h"
+#include "wifi_voice.h"
 #include "noise_control.h"
 #if CONFIG_MUSE_WASM_APPS
 #include "muse_apps.h"
@@ -2385,6 +2386,9 @@ static char *build_register_json(void) {
 #endif
 #if CONFIG_MEOWKIT_IMU
     imu_commands_register(commands);
+#endif
+#if CONFIG_MEOWKIT_WIFI_VOICE
+    wifi_voice_register(commands);
 #endif
 #if CONFIG_MUSE_BOOTGUARD_SAFE_LINK_QUIET
     // SAFE mode on a build without musegadgets: link.register lists

@@ -22,6 +22,7 @@ set(GADGET_SRCS
     "ble_commands.c"
     "ir_commands.c"
     "imu_commands.c"
+    "wifi_voice.c"
     "ble_coex.c"
     "pipeline_bench.cpp"
     "ghash32.c"

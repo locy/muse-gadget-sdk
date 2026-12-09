@@ -60,3 +60,5 @@ CONFIG_MEOWKIT_IR=y
 CONFIG_MEOWKIT_TTS=y
 # 六軸：Muse 指令 motion.read（BMI270，第一次讀才啟動）
 CONFIG_MEOWKIT_IMU=y
+# 語音切換已儲存的 Wi-Fi（wifi.list/scan/switch/forget）
+CONFIG_MEOWKIT_WIFI_VOICE=y

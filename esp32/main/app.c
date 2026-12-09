@@ -71,6 +71,7 @@
 #endif
 #include "ir_commands.h"
 #include "imu_commands.h"
+#include "wifi_voice.h"
 #include "ble_server.h"
 #include "resetup_gap.h"
 #include "helper_task.h"
@@ -3738,6 +3739,11 @@ static cJSON *on_ws_command(
 #if CONFIG_MEOWKIT_IMU
     if (imu_commands_handles(command)) {
         return imu_commands_handle(command, params, request_id, session_generation);
+    }
+#endif
+#if CONFIG_MEOWKIT_WIFI_VOICE
+    if (wifi_voice_handles(command)) {
+        return wifi_voice_handle(command, params, request_id, session_generation);
     }
 #endif
 #if !CONFIG_MUSE_GADGET_BLE_STANDALONE
