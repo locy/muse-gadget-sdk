@@ -44,9 +44,4 @@ menu "MeowKit dual-boot"
         int "Port for /say"
         depends on MEOWKIT_SAY_SERVER
         default 8080
-
-    config MEOWKIT_SAY_TOKEN
-        string "Bearer token for /say (empty: server off). Put it in a local, untracked sdkconfig file"
-        depends on MEOWKIT_SAY_SERVER
-        default ""
 endmenu

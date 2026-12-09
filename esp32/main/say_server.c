@@ -1,5 +1,5 @@
 // MeowKit 區網推播（CONFIG_MEOWKIT_SAY_SERVER）：讓別的程式叫掌機開口，例如 Claude Code hook 跑完任務。
-//   POST /say      Authorization: Bearer <CONFIG_MEOWKIT_SAY_TOKEN>，本文＝要唸的 UTF-8 純文字（≤ 1000 bytes）
+//   POST /say      Authorization: Bearer <CONFIG_MEOWKIT_TTS_TOKEN>，本文＝要唸的 UTF-8 純文字（≤ 1000 bytes）
 //                  → 202 {"success":true}；畫面顯示並用自架 TTS 唸出（meowkit_say）
 //   GET  /version  → {"version":"..."}
 // token 沒設就不開 server。只在 Wi-Fi 區網可達；請搭配路由器把裝置 IP 固定。
@@ -49,7 +49,7 @@ static bool authorized(httpd_req_t *req)
 {
     char got[96] = { 0 };
     static const char prefix[] = "Bearer ";
-    const char *want = CONFIG_MEOWKIT_SAY_TOKEN;
+    const char *want = CONFIG_MEOWKIT_TTS_TOKEN;
     if (httpd_req_get_hdr_value_str(req, "Authorization", got, sizeof(got)) != ESP_OK ||
         strncmp(got, prefix, sizeof(prefix) - 1) != 0) {
         return false;
@@ -107,42 +107,33 @@ static void speak(const char *text)
 static void poll_task(void *arg)
 {
     (void)arg;
-    char url[160], auth[112], *body = heap_caps_malloc(SAY_MAX + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    /* CONFIG_MEOWKIT_TTS_URL 是 .../tts，換成 .../say/poll */
-    strlcpy(url, CONFIG_MEOWKIT_TTS_URL, sizeof(url));
-    char *slash = strrchr(url, '/');
-    if (!body || !slash) {
+    char *body = heap_caps_malloc(SAY_MAX + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!body) {
         vTaskDelete(NULL);
         return;
     }
-    strlcpy(slash, "/say/poll?wait=0", sizeof(url) - (slash - url));
-    snprintf(auth, sizeof(auth), "Bearer %s", CONFIG_MEOWKIT_SAY_TOKEN);
-    for (;; vTaskDelay(pdMS_TO_TICKS(5000))) {
+    for (;;) {
+        /* 在家 5 秒問一次；走公開 HTTPS（不在家）30 秒一次，省 TLS 握手與電 */
+        vTaskDelay(pdMS_TO_TICKS(meowkit_tts_public() ? 30000 : 5000));
         if (!mk_feature("say_poll")) continue;
-        esp_http_client_config_t cfg = { .url = url, .timeout_ms = 8000 };
-        esp_http_client_handle_t c = esp_http_client_init(&cfg);
-        bool ok = false;
-        if (c) {
-            esp_http_client_set_header(c, "Authorization", auth);
-            if (esp_http_client_open(c, 0) == ESP_OK) {
-                int64_t len = esp_http_client_fetch_headers(c);
-                int status = esp_http_client_get_status_code(c);
-                ok = status == 200 || status == 204;
-                if (status == 200 && len > 0 && len <= SAY_MAX) {
-                    int n = esp_http_client_read_response(c, body, (int)len);
-                    if (n > 0) {
-                        body[n] = '\0';
-                        ESP_LOGI(TAG, "say from server: %d bytes", n);
-                        speak(body);
-                    }
-                } else if (status == 401) {
-                    ESP_LOGW(TAG, "say poll: token rejected by the server");
-                    ok = false;
-                }
-            }
-            esp_http_client_cleanup(c);
+        esp_http_client_handle_t c = meowkit_tts_open("/say/poll?wait=0", HTTP_METHOD_GET, -1, 8000);
+        if (!c) {
+            vTaskDelay(pdMS_TO_TICKS(25000));   /* 伺服器沒開或網路斷：慢一點再試 */
+            continue;
         }
-        if (!ok) vTaskDelay(pdMS_TO_TICKS(25000));   /* 伺服器沒開或網路斷：慢一點再試 */
+        int64_t len = esp_http_client_fetch_headers(c);
+        int status = esp_http_client_get_status_code(c);
+        if (status == 200 && len > 0 && len <= SAY_MAX) {
+            int n = esp_http_client_read_response(c, body, (int)len);
+            if (n > 0) {
+                body[n] = '\0';
+                ESP_LOGI(TAG, "say from server: %d bytes", n);
+                speak(body);
+            }
+        } else if (status == 401) {
+            ESP_LOGW(TAG, "say poll: token rejected by the server");
+        }
+        esp_http_client_cleanup(c);
     }
 }
 
@@ -185,7 +176,7 @@ static void on_feature(const char *name, bool on)
 
 void say_server_start(void)
 {
-    if (!CONFIG_MEOWKIT_SAY_TOKEN[0]) {
+    if (!CONFIG_MEOWKIT_TTS_TOKEN[0]) {
         ESP_LOGI(TAG, "no token configured: /say off");
         return;
     }

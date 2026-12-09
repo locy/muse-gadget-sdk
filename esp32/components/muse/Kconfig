@@ -545,6 +545,21 @@ config MEOWKIT_TTS_URL
     help
         Put the real address in a local, untracked sdkconfig file.
 
+config MEOWKIT_TTS_URL_PUBLIC
+    string "Public HTTPS fallback for the TTS server, e.g. https://tts.example.com/tts (empty: LAN only)"
+    depends on MEOWKIT_TTS
+    default ""
+    help
+        Tried when the LAN address doesn't answer within 3 s (e.g. away from home),
+        then used for 5 minutes. Verified with the ESP-IDF certificate bundle.
+
+config MEOWKIT_TTS_TOKEN
+    string "Bearer token for the TTS server (/tts, /say/poll and the device's own /say)"
+    depends on MEOWKIT_TTS
+    default ""
+    help
+        Must match SAY_TOKEN on the server. Put it in a local, untracked sdkconfig file.
+
 config MUSE_CJK_FONT_SD
         bool "Load the CJK caption font from microSD instead of flash"
         depends on MUSE_CJK_FONT && MUSE_BOARD_MEOWKIT_S3

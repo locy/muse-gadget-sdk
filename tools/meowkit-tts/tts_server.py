@@ -7,7 +7,7 @@
 用法：python tts_server.py [--host 0.0.0.0] [--port 8005] [--voice zh-TW-HsiaoChenNeural]
       [--say-token TOKEN] [--log-file logs/tts.log]
 設定優先順序：CLI > 環境變數（TTS_HOST/TTS_PORT/TTS_VOICE/SAY_TOKEN/LOG_FILE）> 預設值。
-SAY_TOKEN 沒設就不開 /say。
+SAY_TOKEN 沒設就不開 /say、/tts 不驗證；設了則 /tts、/say、/say/poll 都要 Bearer token。
 """
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from logging.handlers import RotatingFileHandler
 
 import edge_tts
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 MAX_TEXT = 8000   # 位元組；Muse 一則回覆的文字上限是 32 KB，唸太長也沒意義
 SAY_MAX = 1000
 POLL_WAIT_S = 25
@@ -119,6 +119,9 @@ def make_handler(voice: str, say_token: str) -> type[BaseHTTPRequestHandler]:
                 return
             if self.path != "/tts":
                 self.send_error(404)
+                return
+            if say_token and not self._authorized():   # 有設 token 就連 /tts 一起保護（可經 Cloudflare 公開）
+                self._fail(401, "unauthorized", "missing or wrong bearer token")
                 return
             length = int(self.headers.get("Content-Length") or 0)
             if length <= 0 or length > MAX_TEXT:

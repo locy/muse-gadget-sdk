@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "esp_http_client.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -21,6 +22,12 @@ bool meowkit_tts_start(const char *text);
 bool meowkit_say(const char *text);
 /* 重播上一則回覆的語音（最多 256 KB MP3，約 40 秒）；沒有可播的回 false。 */
 bool meowkit_replay_last(void);
+/* 連到自架 TTS 服務的 path（如 "/tts"、"/say/poll?wait=0"）：先區網、不通改公開 HTTPS，帶 token。
+ * body_len >= 0 時設純文字 Content-Type 並 open 成可寫 body；-1 用於 GET。回傳已 open 的 client，失敗 NULL。 */
+esp_http_client_handle_t meowkit_tts_open(const char *path, esp_http_client_method_t method, int body_len,
+                                          int timeout_ms);
+/* 上一次連到的是公開網址（不在家）：輪詢放慢 */
+bool meowkit_tts_public(void);
 /* 作廢進行中的那則（turn 結束、取消）。 */
 void meowkit_tts_cancel(void);
 /* 取到手的 MP3 位元組；*state 在全部取完後變 ENDED／FAILED。不阻塞。 */

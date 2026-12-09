@@ -13,7 +13,9 @@
 #include <string.h>
 
 #include "esp_heap_caps.h"
+#include "esp_crt_bundle.h"
 #include "esp_http_client.h"
+#include "esp_timer.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -65,23 +67,75 @@ static void replay_keep(uint32_t job, const uint8_t *data, size_t n)
     portEXIT_CRITICAL(&s_replay_mux);
 }
 
+/* ---- 連線：先區網（HTTP，快），連不到改公開網址（HTTPS，IDF 憑證包驗證）；
+ * 區網失敗記 5 分鐘，期間直接走公開，不每次等逾時。都帶 Bearer token ---- */
+#define LAN_RETRY_US (5LL * 60 * 1000000)
+static int64_t s_lan_down_until;
+static bool s_public;
+
+bool meowkit_tts_public(void)
+{
+    return s_public;
+}
+
+/* 把設定的 .../tts 換成 .../<path> */
+static void url_for(char *out, size_t cap, const char *configured, const char *path)
+{
+    strlcpy(out, configured, cap);
+    char *slash = strrchr(out, '/');
+    if (slash && slash > strstr(out, "//") + 1) {
+        strlcpy(slash, path, cap - (slash - out));
+    }
+}
+
+esp_http_client_handle_t meowkit_tts_open(const char *path, esp_http_client_method_t method, int body_len,
+                                          int timeout_ms)
+{
+    const char *bases[2] = { CONFIG_MEOWKIT_TTS_URL, CONFIG_MEOWKIT_TTS_URL_PUBLIC };
+    int64_t now = esp_timer_get_time();
+    for (int i = (now < s_lan_down_until && bases[1][0]) ? 1 : 0; i < 2; i++) {
+        if (!bases[i][0]) continue;
+        char url[192];
+        url_for(url, sizeof(url), bases[i], path);
+        esp_http_client_config_t cfg = {
+            .url = url,
+            .method = method,
+            .timeout_ms = i == 0 && bases[1][0] ? 3000 : timeout_ms,   /* 區網：3 秒連不上就換公開 */
+            .buffer_size = CHUNK,
+            .crt_bundle_attach = i == 1 ? esp_crt_bundle_attach : NULL,
+        };
+        esp_http_client_handle_t c = esp_http_client_init(&cfg);
+        if (!c) return NULL;
+        if (CONFIG_MEOWKIT_TTS_TOKEN[0]) {
+            char auth[112];
+            snprintf(auth, sizeof(auth), "Bearer %s", CONFIG_MEOWKIT_TTS_TOKEN);
+            esp_http_client_set_header(c, "Authorization", auth);
+        }
+        if (body_len >= 0) esp_http_client_set_header(c, "Content-Type", "text/plain; charset=utf-8");
+        if (esp_http_client_open(c, body_len > 0 ? body_len : 0) == ESP_OK) {
+            esp_http_client_set_timeout_ms(c, timeout_ms);
+            if (s_public != (i == 1)) ESP_LOGI(TAG, "TTS server: %s", i == 1 ? "public HTTPS" : "LAN");
+            s_public = i == 1;
+            if (i == 0) s_lan_down_until = 0;
+            return c;
+        }
+        esp_http_client_cleanup(c);
+        if (i == 0) s_lan_down_until = now + LAN_RETRY_US;
+    }
+    return NULL;
+}
+
 static bool fetch(const req_t *r, uint8_t *buf)
 {
-    esp_http_client_config_t cfg = {
-        .url = CONFIG_MEOWKIT_TTS_URL,
-        .method = HTTP_METHOD_POST,
-        .timeout_ms = 15000,
-        .buffer_size = CHUNK,
-    };
-    esp_http_client_handle_t c = esp_http_client_init(&cfg);
+    size_t len = strlen(r->text);
+    esp_http_client_handle_t c = meowkit_tts_open("/tts", HTTP_METHOD_POST, (int)len, 15000);
     if (!c) {
+        ESP_LOGW(TAG, "TTS server unreachable");
         return false;
     }
     bool ok = false;
-    size_t len = strlen(r->text);
-    esp_http_client_set_header(c, "Content-Type", "text/plain; charset=utf-8");
-    if (esp_http_client_open(c, len) != ESP_OK || esp_http_client_write(c, r->text, len) != (int)len) {
-        ESP_LOGW(TAG, "POST %s failed", CONFIG_MEOWKIT_TTS_URL);
+    if (esp_http_client_write(c, r->text, len) != (int)len) {
+        ESP_LOGW(TAG, "POST /tts failed");
         goto out;
     }
     esp_http_client_fetch_headers(c);
@@ -248,14 +302,10 @@ static void say_task(void *arg)
         if (xQueueReceive(s_say_q, &text, portMAX_DELAY) != pdTRUE) continue;
         uint8_t *buf = heap_caps_malloc(SAY_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         size_t len = 0;
-        esp_http_client_config_t cfg = {
-            .url = CONFIG_MEOWKIT_TTS_URL, .method = HTTP_METHOD_POST, .timeout_ms = 15000, .buffer_size = CHUNK,
-        };
-        esp_http_client_handle_t c = buf ? esp_http_client_init(&cfg) : NULL;
         size_t tl = strlen(text);
+        esp_http_client_handle_t c = buf ? meowkit_tts_open("/tts", HTTP_METHOD_POST, (int)tl, 15000) : NULL;
         if (c) {
-            esp_http_client_set_header(c, "Content-Type", "text/plain; charset=utf-8");
-            if (esp_http_client_open(c, tl) == ESP_OK && esp_http_client_write(c, text, tl) == (int)tl) {
+            if (esp_http_client_write(c, text, tl) == (int)tl) {
                 esp_http_client_fetch_headers(c);
                 if (esp_http_client_get_status_code(c) == 200) {
                     for (int n; len < SAY_MAX && (n = esp_http_client_read(c, (char *)buf + len, SAY_MAX - len)) > 0;) {
