@@ -14,8 +14,4 @@ menu "MeowKit dual-boot"
         bool "Muse commands for MeowKit's infrared (ir.learn/send/list/delete; TX GPIO7, RX GPIO5, signals on microSD)"
         depends on MUSE_CJK_FONT_SD
         default n
-    config MEOWKIT_NFC
-        bool "Muse command for MeowKit's NFC reader (nfc.scan; ST25R3916 on I2C 0x50, NFC-A only)"
-        depends on MUSE_CJK_FONT_SD && MUSE_BOARD_MEOWKIT_S3
-        default n
 endmenu

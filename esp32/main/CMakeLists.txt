@@ -21,8 +21,6 @@ set(GADGET_SRCS
     "ble_client.c"
     "ble_commands.c"
     "ir_commands.c"
-    "nfc_commands.c"
-    "st25r3916.c"
     "ble_coex.c"
     "pipeline_bench.cpp"
     "ghash32.c"
@@ -67,7 +65,6 @@ endif()
 
 set(GADGET_REQUIRES
     esp_driver_rmt   # MeowKit 紅外線（ir_commands.c）
-    esp_driver_i2c   # MeowKit NFC（st25r3916.c）
     nvs_flash
     network_proxy
     muse_restart

@@ -542,7 +542,7 @@ static const muse_board_t s_board = {
     .battery_shutdown_mv = 3300,
 };
 
-/* 給 main/st25r3916.c（NFC，0x50）共用同一條 I2C bus；init 前回 NULL */
+/* 給 main/ 其他 I2C 裝置共用同一條 bus；init 前回 NULL */
 i2c_master_bus_handle_t meowkit_i2c_bus(void);
 i2c_master_bus_handle_t meowkit_i2c_bus(void)
 {

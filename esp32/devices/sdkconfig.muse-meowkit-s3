@@ -58,5 +58,3 @@ CONFIG_LV_FONT_FMT_TXT_LARGE=y
 CONFIG_MEOWKIT_IR=y
 # 語音回覆：自架 TTS（tools/meowkit-tts）；網址放 devices/sdkconfig.meowkit.local（不進 git）
 CONFIG_MEOWKIT_TTS=y
-# NFC：nfc.scan（ST25R3916，I2C 0x50，只讀 NFC-A）
-CONFIG_MEOWKIT_NFC=y

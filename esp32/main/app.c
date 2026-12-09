@@ -70,7 +70,6 @@
 #include "ble_commands.h"
 #endif
 #include "ir_commands.h"
-#include "nfc_commands.h"
 #include "ble_server.h"
 #include "resetup_gap.h"
 #include "helper_task.h"
@@ -3733,11 +3732,6 @@ static cJSON *on_ws_command(
 #if CONFIG_MEOWKIT_IR
     if (ir_commands_handles(command)) {
         return ir_commands_handle(command, params, request_id, session_generation);
-    }
-#endif
-#if CONFIG_MEOWKIT_NFC
-    if (nfc_commands_handles(command)) {
-        return nfc_commands_handle(command, params, request_id, session_generation);
     }
 #endif
 #if !CONFIG_MUSE_GADGET_BLE_STANDALONE
