@@ -372,7 +372,16 @@ static lv_font_t *cjk_font_read(const char *path)
 
 static void cjk_font_load(void)
 {
-    esp_err_t err = sd_mount();
+    /* 熱重開後 SD 偶發 ESP_ERR_TIMEOUT（slot clk 設不進去），隔一下再試通常就好；失敗的掛載會自行清理。
+     * ponytail: 最多 3 次、各隔 300 ms，最壞多拖 0.6 秒 */
+    esp_err_t err = ESP_FAIL;
+    for (int try = 0; try < 3 && err != ESP_OK; try++) {
+        if (try) {
+            ESP_LOGW(TAG, "microSD mount retry %d (%s)", try, esp_err_to_name(err));
+            vTaskDelay(pdMS_TO_TICKS(300));
+        }
+        err = sd_mount();
+    }
     lv_font_t *f = NULL;
     const char *path = NULL;
     if (err == ESP_OK) {

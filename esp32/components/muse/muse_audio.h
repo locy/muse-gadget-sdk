@@ -33,6 +33,9 @@
 
 esp_err_t muse_audio_init(int volume, int mic_gain_db);
 
+/* MeowKit：Wi-Fi／BLE 啟動前先預留 codec 要的連續 DMA 記憶體，muse_audio_init() 開 codec 前釋放。 */
+void muse_audio_reserve_dma(void);
+
 /* Off closes the codecs: ADC, DAC, speaker amp and I2S stop. On reopens them
  * with the saved volume and mic gain. Reads and writes need it on. */
 void muse_audio_power(bool on);

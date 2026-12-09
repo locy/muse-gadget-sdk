@@ -272,8 +272,23 @@ static esp_err_t read_input(size_t frames)
     return ESP_OK;
 }
 
+/* ponytail: 開機時 Wi-Fi／BLE／TLS 把內部 RAM 切碎，晚開的 codec 常搶不到連續 12.5 KB（audio unavailable）。
+ * 先佔住一塊，init 時釋放。窗口仍有但很小；上限：多佔 13 KB 到 codec 開起來為止。 */
+static void *s_dma_reserve;
+
+void muse_audio_reserve_dma(void)
+{
+    if (s_dma_reserve) return;
+    s_dma_reserve = heap_caps_malloc(13 * 1024, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    ESP_LOGI(TAG, "DMA reserve %s", s_dma_reserve ? "held (13 KB)" : "FAILED");
+}
+
 esp_err_t muse_audio_init(int volume, int mic_gain_db)
 {
+    if (s_dma_reserve) {
+        heap_caps_free(s_dma_reserve);   /* 馬上給 codec 的 DMA buffer 用 */
+        s_dma_reserve = NULL;
+    }
     s_lock = xSemaphoreCreateMutex();
     ESP_RETURN_ON_FALSE(s_lock, ESP_ERR_NO_MEM, TAG, "audio lock");
     esp_err_t err;

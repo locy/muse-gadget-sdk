@@ -15,6 +15,7 @@
  */
 
 #include "muse_restart.h"
+#include "muse_audio.h"
 #include "muse_bootguard.h"
 #include "app.h"
 #include "stack_monitor.h"
@@ -5342,6 +5343,9 @@ void app_run(void) {
         (void)config_erase_key(OWNER_WIPE_KEY);   // the old setup is back: it never changed hands
     }   // else the journal couldn't be read or put back: the mark stays for a boot that can tell
     muse_boot_mark("reprovision");   /* flash work before BLE: its own mark in the boot's marks line */
+#endif
+#if CONFIG_MUSE_BOARD_MEOWKIT_S3
+    muse_audio_reserve_dma();   /* 先於 Wi-Fi／BLE，見 muse_audio.c */
 #endif
     wifi_known_init();
 
