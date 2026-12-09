@@ -206,9 +206,13 @@ esp_err_t muse_settings_init(void)
     atomic_store(&s_avatar_source, b == MUSE_AVATAR_PERSONAL ? b : MUSE_AVATAR_BUILTIN);
 #endif
     load_u8("volume", &s.volume);
+#if !CONFIG_MUSE_BOARD_MEOWKIT_S3
+    /* MeowKit（觸控）：喇叭「關」不跨開機保留。觸控誤長按圖示或音量滑到 0 會存成 speaker=0，
+     * 之後整機無聲、重燒也不會好（2026-12-09 事故）。靜音仍可手動，重開就恢復。 */
     if (nvs_get_u8(s_nvs, "speaker", &b) == ESP_OK) {
         s.speaker_on = b;
     }
+#endif
     load_u8("mic_gain", &s.mic_gain);
 #if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
     if (nvs_get_u8(s_nvs, "voice_notes", &b) == ESP_OK) {
