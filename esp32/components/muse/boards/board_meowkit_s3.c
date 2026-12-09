@@ -23,6 +23,7 @@
 
 #include "muse_audio.h"
 #include "muse_board.h"
+#include "muse_audio_dma.h"
 #include "muse_mem.h"
 
 #if CONFIG_MUSE_CJK_FONT_SD
@@ -494,6 +495,11 @@ static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t 
     i2s_chan_handle_t tx, rx;
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     chan_cfg.auto_clear = true;
+    /* 3 × 160 frames（每方向 30 ms），不用 ESP-IDF 預設的 6 × 240：codec 的 DMA 需求由約 12.5 KB 降到約 4 KB，
+     * 內部 RAM 很緊的這塊板子開機才不會 "audio unavailable"，也少常駐 8 KB 給 Muse 連線（muse_audio_dma.h）。
+     * ponytail: 緩衝變淺，播放時 CPU 被擋超過 30 ms 會爆音；有爆音再調回 4 × 240。 */
+    chan_cfg.dma_desc_num = MUSE_AUDIO_DMA_LIVE_DESC;
+    chan_cfg.dma_frame_num = MUSE_AUDIO_DMA_LIVE_FRAMES;
     ESP_RETURN_ON_ERROR(i2s_new_channel(&chan_cfg, &tx, &rx), TAG, "i2s channel");
     const i2s_std_config_t std_cfg = {
         .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(MUSE_AUDIO_RATE),
@@ -675,6 +681,8 @@ static const muse_board_t s_board = {
     .safe_display_off = safe_display_off,
     .panel_sleep = panel_sleep,
     .audio_init = audio_init,
+    .i2s_dma_desc = MUSE_AUDIO_DMA_LIVE_DESC,   /* audio_init 建的 channel，同上 */
+    .i2s_dma_frames = MUSE_AUDIO_DMA_LIVE_FRAMES,
     .audio_power = audio_power,
     .mic_slot = 0,
     .poll_buttons = poll_buttons,
