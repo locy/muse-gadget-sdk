@@ -28,6 +28,8 @@ esp_http_client_handle_t meowkit_tts_open(const char *path, esp_http_client_meth
                                           int timeout_ms);
 /* 上一次連到的是公開網址（不在家）：輪詢放慢 */
 bool meowkit_tts_public(void);
+/* TTS 服務連線狀態：0 未知、1 區網、2 公開 HTTPS、-1 都連不到（畫面狀態字用） */
+int meowkit_tts_link(void);
 /* 作廢進行中的那則（turn 結束、取消）。 */
 void meowkit_tts_cancel(void);
 /* 取到手的 MP3 位元組；*state 在全部取完後變 ENDED／FAILED。不阻塞。 */

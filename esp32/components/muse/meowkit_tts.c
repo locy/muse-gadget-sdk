@@ -72,10 +72,16 @@ static void replay_keep(uint32_t job, const uint8_t *data, size_t n)
 #define LAN_RETRY_US (5LL * 60 * 1000000)
 static int64_t s_lan_down_until;
 static bool s_public;
+static int s_link;   /* 0 未知、1 區網、2 公開、-1 都連不到 */
 
 bool meowkit_tts_public(void)
 {
     return s_public;
+}
+
+int meowkit_tts_link(void)
+{
+    return s_link;
 }
 
 /* 把設定的 .../tts 換成 .../<path> */
@@ -116,12 +122,14 @@ esp_http_client_handle_t meowkit_tts_open(const char *path, esp_http_client_meth
             esp_http_client_set_timeout_ms(c, timeout_ms);
             if (s_public != (i == 1)) ESP_LOGI(TAG, "TTS server: %s", i == 1 ? "public HTTPS" : "LAN");
             s_public = i == 1;
+            s_link = i == 1 ? 2 : 1;
             if (i == 0) s_lan_down_until = 0;
             return c;
         }
         esp_http_client_cleanup(c);
         if (i == 0) s_lan_down_until = now + LAN_RETRY_US;
     }
+    s_link = -1;
     return NULL;
 }
 

@@ -46,6 +46,9 @@
 #include "muse_chat.h"
 #include "muse_icons.h"
 #include "muse_input.h"
+#if CONFIG_MEOWKIT_TIMER
+#include "meowkit_features.h"
+#endif
 #include "muse_lang.h"
 #include "muse_keypad.h"
 #include "muse_link.h"
@@ -3448,6 +3451,28 @@ static void on_about_fw(lv_event_t *e)
     set_text(s_about_note, buf);
 }
 
+/* ---------- MeowKit：功能開關（meowkit_features.c），改了立刻生效 ---------- */
+#if CONFIG_MEOWKIT_TIMER
+static lv_obj_t *s_meowkit;
+
+static void on_mk_sw(lv_event_t *e)
+{
+    lv_obj_t *sw = lv_event_get_target(e);
+    int i = (int)(intptr_t)lv_obj_get_user_data(sw);
+    mk_feature_set(mk_feature_name(i), lv_obj_has_state(sw, LV_STATE_CHECKED));
+}
+
+static void build_meowkit_page(lv_obj_t *tile)
+{
+    lv_obj_t *list;
+    s_meowkit = page(tile, "MeowKit", true, &list);
+    for (int i = 0; i < mk_feature_count(); i++) {
+        lv_obj_t *sw = switch_row(list, mk_feature_label(i), mk_feature(mk_feature_name(i)), on_mk_sw);
+        lv_obj_set_user_data(sw, (void *)(intptr_t)i);
+    }
+}
+#endif
+
 /* ---------- Home: the v1.0 menu ---------- */
 
 static const page_t WIFI = { &s_wifi, build_wifi_page, NULL };
@@ -3458,6 +3483,9 @@ static const page_t SLEEP = { &s_sleep, build_sleep_page, NULL };
 static const page_t FACE = { &s_facep, build_face_page, NULL };
 static const page_t BATTERY = { &s_battery, build_battery_page, NULL };
 static const page_t TALK = { &s_talk, build_talk_page, NULL };
+#if CONFIG_MEOWKIT_TIMER
+static const page_t MEOWKIT = { &s_meowkit, build_meowkit_page, NULL };
+#endif
 static const page_t ABOUT = { &s_aboutp, build_about_page, NULL };
 #if CONFIG_MUSE_BOARD_WXM_WG1200
 static const page_t WEATHER = { &s_weather, build_weather_page, NULL };
@@ -3552,6 +3580,9 @@ static void build_home(lv_obj_t *tile)
     }
 #endif
     icon_row(list, MUSE_ICON_HOME, "Muse", &s_home_hatch, on_nav, (void *)&HATCH);
+#if CONFIG_MEOWKIT_TIMER
+    row(list, LV_SYMBOL_SETTINGS, "MeowKit", NULL, on_nav, (void *)&MEOWKIT);
+#endif
 #if CONFIG_MUSE_APP_VIEW
     switch_row(list, "Run apps", muse_settings_apps_on(), on_apps_sw);
     if (muse_settings_apps_on()) {

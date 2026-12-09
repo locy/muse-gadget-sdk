@@ -79,7 +79,7 @@ void mk_feature_on_change(void (*apply)(const char *name, bool on))
     s_apply = apply;
 }
 
-static bool set(const char *name, bool on)
+bool mk_feature_set(const char *name, bool on)
 {
     load();
     feature_t *f = find(name);
@@ -91,6 +91,23 @@ static bool set(const char *name, bool on)
         if (s_apply) s_apply(name, on);
     }
     return true;
+}
+
+int mk_feature_count(void)
+{
+    return (int)N;
+}
+
+const char *mk_feature_name(int i)
+{
+    return i >= 0 && i < (int)N ? s_f[i].name : NULL;
+}
+
+const char *mk_feature_label(int i)
+{
+    /* 設定頁用的短名（設定頁字型只有拉丁字） */
+    static const char *const labels[] = { "Push from server", "Push direct :8080", "Flip mute & shake" };
+    return i >= 0 && i < (int)N ? labels[i] : NULL;
 }
 
 static cJSON *list(void)
@@ -105,7 +122,7 @@ cJSON *mk_features_command(const cJSON *params)
     const cJSON *name = cJSON_GetObjectItem(params, "name"), *on = cJSON_GetObjectItem(params, "on");
     cJSON *r = cJSON_CreateObject();
     if (cJSON_IsString(name)) {
-        if (!cJSON_IsBool(on) || !set(name->valuestring, cJSON_IsTrue(on))) {
+        if (!cJSON_IsBool(on) || !mk_feature_set(name->valuestring, cJSON_IsTrue(on))) {
             cJSON_AddBoolToObject(r, "ok", false);
             cJSON *e = cJSON_AddObjectToObject(r, "error");
             cJSON_AddStringToObject(e, "code", "invalid_params");
@@ -153,7 +170,7 @@ bool mk_features_console(const char *line)
     if (strncmp(line, "feature=", 8)) return false;
     char name[32];
     int v;
-    bool ok = sscanf(line + 8, "%31[^:]:%d", name, &v) == 2 && set(name, v != 0);
+    bool ok = sscanf(line + 8, "%31[^:]:%d", name, &v) == 2 && mk_feature_set(name, v != 0);
     printf("@feature %s\n", ok ? "ok" : "error");
     return true;
 }

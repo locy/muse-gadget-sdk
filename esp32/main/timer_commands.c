@@ -20,6 +20,7 @@
 #include "freertos/task.h"
 #include "ir_commands.h"
 #include "meowkit_tts.h"
+#include "meowkit_status.h"
 #include "muse_clock.h"
 #include "muse_state.h"
 #if CONFIG_MEOWKIT_SAY_SERVER
@@ -104,6 +105,7 @@ static void task(void *arg)
 #if CONFIG_MEOWKIT_SAY_SERVER
     say_server_start();   /* 網路已起來；順便在這裡開，省一個 task */
 #endif
+    meowkit_status_start();   /* 畫面右上角：區網／外網／語音離線 */
     xSemaphoreTake(s_lock, portMAX_DELAY);
     load();
     xSemaphoreGive(s_lock);

@@ -23,6 +23,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"
 #include "noise_control.h"
 
 static const char *TAG = "ir";
@@ -385,7 +386,9 @@ cJSON *ir_commands_handle(const char *command, const cJSON *params, const char *
     if (!s_jobs) {
         s_jobs = xQueueCreate(2, sizeof(job_t *));
         // 內部 RAM 的 stack：會碰 SD（FAT）與 RMT
-        if (!s_jobs || xTaskCreate(worker, "ir_cmd", 4096, NULL, 4, NULL) != pdPASS) {
+        // stack 放 PSRAM（只碰 RMT 與 microSD 的 FAT，不碰內部 flash）：用過一次後省 4 KB 內部 RAM
+        if (!s_jobs || xTaskCreatePinnedToCoreWithCaps(worker, "ir_cmd", 4096, NULL, 4, NULL, tskNO_AFFINITY,
+                                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
             if (s_jobs) vQueueDelete(s_jobs);
             s_jobs = NULL;
             return err("out_of_memory", "failed to start the IR command task");
