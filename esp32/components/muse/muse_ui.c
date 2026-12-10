@@ -1266,6 +1266,9 @@ static void on_speaker_event(lv_event_t *e)
         speaker_grow(true);
         break;
     case LV_EVENT_LONG_PRESSED:
+#if CONFIG_MUSE_BOARD_MEOWKIT_S3
+        if (on) break;   /* 拿著時手指常壓到螢幕：不讓長按靜音 */
+#endif
         muse_settings_set_speaker_on(!on);
         show_speaker(!on);
         if (idle) {
@@ -1273,6 +1276,9 @@ static void on_speaker_event(lv_event_t *e)
         }
         break;
     case LV_EVENT_SHORT_CLICKED:
+#if CONFIG_MUSE_BOARD_MEOWKIT_S3
+        if (on) break;   /* 沒有「長按靜音」可提示 */
+#endif
         if (idle) {
             muse_state_set_hint(on ? "Hold to mute" : "Hold to unmute");
         }

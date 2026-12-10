@@ -571,6 +571,8 @@ static unsigned poll_buttons(void)
         int v = muse_settings_volume() + step;
         v = v < 0 ? 0 : v > 100 ? 100 : v;
         muse_settings_set_volume(v);   /* 存 NVS 並通知 muse_audio 套用 */
+        /* 往上推就開喇叭（同原廠滑動調音量），否則開關關著時怎麼推都沒聲音 */
+        if (step > 0 && !muse_settings_speaker_on()) muse_settings_set_speaker_on(true);
         muse_ui_show_volume_hint(v);
         muse_voice_request_chirp();
     }

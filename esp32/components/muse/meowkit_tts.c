@@ -325,6 +325,11 @@ static void say_task(void *arg)
         }
         if (len) {
             ESP_LOGI(TAG, "say: %u bytes of text -> %u bytes MP3", (unsigned)tl, (unsigned)len);
+            /* 「重播上一則」＝最後唸的那則。UINT32_MAX 不是對話工作號，下一則對話會從頭覆蓋 */
+            portENTER_CRITICAL(&s_replay_mux);
+            s_replay_len = 0;
+            portEXIT_CRITICAL(&s_replay_mux);
+            replay_keep(UINT32_MAX, buf, len);
             play_mp3(buf, len);   /* 交出所有權 */
         } else {
             ESP_LOGW(TAG, "say failed");

@@ -739,6 +739,9 @@ static void on_speaker(lv_event_t *e)
         break;
     case LV_EVENT_LONG_PRESSED: {
         bool on = !muse_settings_speaker_on();
+#if CONFIG_MUSE_BOARD_MEOWKIT_S3
+        if (!on) break;   /* 拿著時手指常壓到螢幕：不讓長按靜音，要靜音用音量 0 或翻面 */
+#endif
         muse_settings_set_speaker_on(on);   /* reported to the app as speaker_volume */
         show_speaker();
         break;
